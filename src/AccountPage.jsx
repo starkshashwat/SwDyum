@@ -13,6 +13,16 @@ function AccountPage({ onNavigate, currentUser, setCurrentUser }) {
     email: currentUser?.email || '',
     phone: currentUser?.phone || ''
   });
+
+  useEffect(() => {
+    if (currentUser) {
+      setProfileData({
+        name: currentUser.name || '',
+        email: currentUser.email || '',
+        phone: currentUser.phone || ''
+      });
+    }
+  }, [currentUser]);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteStatus, setDeleteStatus] = useState('');
   const [profileSuccess, setProfileSuccess] = useState(false);

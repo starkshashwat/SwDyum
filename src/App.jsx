@@ -104,6 +104,30 @@ function App() {
   useEffect(() => {
     let isMounted = true;
 
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const oauthError = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+    if (oauthError) {
+      console.error('[auth] OAuth callback error:', oauthError);
+      setToastMessage('Sign in failed. Please try again.');
+      setTimeout(() => setToastMessage(''), 4000);
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    const consumePostAuthRedirect = () => {
+      const target = sessionStorage.getItem('swadyum_post_auth_redirect');
+      if (!target) return;
+      sessionStorage.removeItem('swadyum_post_auth_redirect');
+      if (target === 'account' || target === 'checkout') {
+        setIsAuthModalOpen(false);
+        setPendingCheckout(null);
+        setCurrentPage(target);
+        window.history.replaceState({}, '', `/${target}`);
+        setToastMessage('Login successfully!');
+        setTimeout(() => setToastMessage(''), 3000);
+      }
+    };
+
     const buildFallbackUser = (user) => ({
       id: user.id,
       name: user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split('@')[0] || 'Valued Customer',
@@ -146,6 +170,7 @@ function App() {
       if (session?.user) {
         const fallback = buildFallbackUser(session.user);
         setCurrentUser((prev) => (prev?.id === session.user.id ? { ...fallback, ...prev } : fallback));
+        consumePostAuthRedirect();
         await loadProfile(session.user);
       }
     };
@@ -162,8 +187,9 @@ function App() {
       if (session?.user) {
         const fallback = buildFallbackUser(session.user);
         setCurrentUser((prev) => (prev?.id === session.user.id ? prev : fallback));
-        if (event === 'SIGNED_IN') {
+        if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
           setIsAuthModalOpen(false);
+          consumePostAuthRedirect();
         }
         // Defer Supabase DB query outside the auth lock callback to prevent deadlock
         setTimeout(() => {
@@ -505,6 +531,7 @@ function App() {
         }}
         isLinking={currentUser && (!currentUser.phone || !currentUser.phone_verified)}
         userId={currentUser?.id}
+        pendingRedirect={pendingCheckout?.type || null}
         onSuccess={(profile) => {
           setCurrentUser(profile);
           setIsAuthModalOpen(false);

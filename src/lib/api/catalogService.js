@@ -279,10 +279,9 @@ async function fetchSupabaseProducts() {
             *,
             categories (name, slug),
             product_images (url, is_primary, display_order),
-            product_variants (id, weight_label, price, mrp, stock_quantity, reserved_quantity, is_active)
+            product_variants (id, weight_label, price, mrp, stock_quantity, reserved_quantity)
         `)
         .eq('is_active', true)
-        .order('sort_order', { ascending: true })
         .order('created_at', { ascending: false });
 
     if (error) throw error;
@@ -299,7 +298,7 @@ async function fetchSupabaseProductBySlug(slug) {
             *,
             categories (name, slug),
             product_images (url, is_primary, display_order),
-            product_variants (id, weight_label, price, mrp, stock_quantity, reserved_quantity, is_active)
+            product_variants (id, weight_label, price, mrp, stock_quantity, reserved_quantity)
         `)
         .eq('slug', slug)
         .eq('is_active', true)
@@ -308,19 +307,13 @@ async function fetchSupabaseProductBySlug(slug) {
     if (error) throw error;
     if (!product) return null;
 
-    // Fetch normalized child tables cleanly in parallel (tolerate absent tables)
-    const [ingRes, tbRes, faqRes, stepRes, statsMap] = await Promise.all([
-        supabase.from('product_ingredients').select('*').eq('product_id', product.id).order('sort_order', { ascending: true }).then((r) => (r.error ? [] : r.data || [])).catch(() => []),
-        supabase.from('product_trust_badges').select('*').eq('product_id', product.id).eq('is_active', true).order('sort_order', { ascending: true }).then((r) => (r.error ? [] : r.data || [])).catch(() => []),
-        supabase.from('product_faqs').select('*').eq('product_id', product.id).eq('is_active', true).order('sort_order', { ascending: true }).then((r) => (r.error ? [] : r.data || [])).catch(() => []),
-        supabase.from('product_process_steps').select('*').eq('product_id', product.id).eq('is_active', true).order('step_number', { ascending: true }).then((r) => (r.error ? [] : r.data || [])).catch(() => []),
-        fetchReviewAggregates([product.id]),
-    ]);
+    const statsMap = await fetchReviewAggregates([product.id]);
 
-    product.product_ingredients = ingRes;
-    product.product_trust_badges = tbRes;
-    product.product_faqs = faqRes;
-    product.product_process_steps = stepRes;
+    // Normalized child tables are not deployed on the live schema; pdp_config holds these fields.
+    product.product_ingredients = [];
+    product.product_trust_badges = [];
+    product.product_faqs = [];
+    product.product_process_steps = [];
 
     return withPdpContent(transformProductDetail(product, statsMap[product.id]), slug);
 }

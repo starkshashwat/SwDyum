@@ -121,17 +121,18 @@ function CategoryPage({ categorySlug, onNavigate }) {
 
           <div className="category-products-grid">
             {filteredProducts.map((p) => {
-              const size = Object.keys(p.prices)[0];
-              const price = p.prices[size];
+              const size = Object.keys(p.prices || {})[0] || '250g';
+              const price = p.prices?.[size] ?? p.base_price ?? 0;
+              const rating = Number(p.rating) || 0;
               return (
                 <div key={p.slug} className="cat-product-card" onClick={() => onNavigate('product-' + p.slug)}>
                   <div className="cat-prod-img-box">
                     <img src={p.image} alt={p.name} className="cat-prod-img" />
                   </div>
                   <div className="cat-prod-info">
-                    <div className="cat-prod-rating">{"★".repeat(Math.floor(p.rating))} <span className="rating-num">({p.rating})</span></div>
+                    <div className="cat-prod-rating">{"★".repeat(Math.floor(rating))} <span className="rating-num">({rating})</span></div>
                     <h3 className="cat-prod-name">{p.name}</h3>
-                    <p className="cat-prod-tagline">{p.description.substring(0, 40)}...</p>
+                    <p className="cat-prod-tagline">{(p.description || '').substring(0, 40)}...</p>
                     <div className="cat-prod-footer">
                       <span className="cat-prod-price">₹{price} <small>/ {size}</small></span>
                       <button className="cat-prod-btn" onClick={(e) => {

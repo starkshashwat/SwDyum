@@ -16,7 +16,7 @@ async function readFnErrorMessage(funcError, fallback) {
   return funcError?.message || fallback;
 }
 
-export default function AuthModal({ isOpen, onClose, onSuccess, isLinking = false, userId = null }) {
+export default function AuthModal({ isOpen, onClose, onSuccess, isLinking = false, userId = null, pendingRedirect = null }) {
   const [step, setStep] = useState(1);
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState(['', '', '', '', '', '']);
@@ -39,6 +39,9 @@ export default function AuthModal({ isOpen, onClose, onSuccess, isLinking = fals
     setIsLoading(true);
     setError('');
     try {
+      if (pendingRedirect) {
+        sessionStorage.setItem('swadyum_post_auth_redirect', pendingRedirect);
+      }
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
