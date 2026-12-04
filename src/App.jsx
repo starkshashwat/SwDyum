@@ -102,77 +102,73 @@ function App() {
   }, [currentUser]);
 
   useEffect(() => {
+    let isMounted = true;
+
+    const buildFallbackUser = (user) => ({
+      id: user.id,
+      name: user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split('@')[0] || 'Valued Customer',
+      email: user.email || '',
+      phone: user.user_metadata?.phone || user.phone || '',
+      avatar_url: user.user_metadata?.avatar_url || user.user_metadata?.picture || '',
+      address: '',
+      city: '',
+      state: '',
+      zip: ''
+    });
+
+    const loadProfile = async (user) => {
+      if (!user || !isMounted) return;
+      const fallback = buildFallbackUser(user);
+      try {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', user.id)
+          .maybeSingle();
+
+        if (!isMounted) return;
+        if (profile) {
+          setCurrentUser({
+            ...fallback,
+            ...profile,
+            name: profile.name || fallback.name,
+            email: profile.email || fallback.email,
+          });
+        }
+      } catch (e) {
+        // Keep fallback user if profile query fails
+      }
+    };
+
     const fetchSession = async () => {
       const { data: { session } } = await supabase.auth.getSession();
+      if (!isMounted) return;
       if (session?.user) {
-        try {
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', session.user.id)
-            .single();
-
-          if (profile) {
-            setCurrentUser(profile);
-            if (!profile.phone_verified && !profile.phone) {
-              setIsAuthModalOpen(true);
-            }
-          } else {
-            const tempUser = {
-              id: session.user.id,
-              name: session.user.user_metadata?.name || 'Valued Customer',
-              email: session.user.email,
-              phone: session.user.user_metadata?.phone || '',
-              address: '',
-              city: '',
-              state: '',
-              zip: ''
-            };
-            setCurrentUser(tempUser);
-            if (!tempUser.phone) {
-              setIsAuthModalOpen(true);
-            }
-          }
-        } catch (e) {
-          // Keep cached local profile if any
-        }
+        const fallback = buildFallbackUser(session.user);
+        setCurrentUser((prev) => (prev?.id === session.user.id ? { ...fallback, ...prev } : fallback));
+        await loadProfile(session.user);
       }
     };
     fetchSession();
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (session?.user) {
-        try {
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', session.user.id)
-            .single();
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!isMounted) return;
+      if (event === 'SIGNED_OUT') {
+        localStorage.removeItem('swadyum_current_user');
+        setCurrentUser(null);
+        return;
+      }
 
-          if (profile) {
-            setCurrentUser(profile);
-            if (!profile.phone_verified && !profile.phone) {
-              setIsAuthModalOpen(true);
-            }
-          } else {
-            const tempUser = {
-              id: session.user.id,
-              name: session.user.user_metadata?.name || 'Valued Customer',
-              email: session.user.email,
-              phone: session.user.user_metadata?.phone || '',
-              address: '',
-              city: '',
-              state: '',
-              zip: ''
-            };
-            setCurrentUser(tempUser);
-            if (!tempUser.phone) {
-              setIsAuthModalOpen(true);
-            }
-          }
-        } catch (e) {
-          // fallback
+      if (session?.user) {
+        const fallback = buildFallbackUser(session.user);
+        setCurrentUser((prev) => (prev?.id === session.user.id ? prev : fallback));
+        if (event === 'SIGNED_IN') {
+          setIsAuthModalOpen(false);
         }
+        // Defer Supabase DB query outside the auth lock callback to prevent deadlock
+        setTimeout(() => {
+          loadProfile(session.user);
+        }, 0);
       } else {
         // If there is no standard Supabase session, check if a custom WhatsApp session exists
         const saved = localStorage.getItem('swadyum_current_user');
@@ -183,6 +179,7 @@ function App() {
     });
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe();
     };
   }, []);
