@@ -29,11 +29,11 @@ async function verifyMetaSignature(rawBody: string, signatureHeader: string | nu
   return diff === 0;
 }
 
-async function processMedia(mediaId: string, supabase: any): Promise<string | null> {
+async function processMedia(mediaId: string, supabase: any): Promise<{ mediaPath: string; mimeType: string } | null> {
   try {
-    const WHATSAPP_API_TOKEN = Deno.env.get("WHATSAPP_API_TOKEN");
+    const WHATSAPP_API_TOKEN = Deno.env.get("WHATSAPP_ACCESS_TOKEN") || Deno.env.get("WHATSAPP_API_TOKEN");
     if (!WHATSAPP_API_TOKEN) {
-      console.error("Missing WHATSAPP_API_TOKEN");
+      console.error("Missing WHATSAPP_ACCESS_TOKEN / WHATSAPP_API_TOKEN");
       return null;
     }
 
@@ -49,7 +49,7 @@ async function processMedia(mediaId: string, supabase: any): Promise<string | nu
     
     const metaData = await metaRes.json();
     const mediaUrl = metaData.url;
-    const mimeType = metaData.mime_type;
+    const mimeType = metaData.mime_type || "application/octet-stream";
 
     // 2. Download actual binary from Meta
     const mediaRes = await fetch(mediaUrl, {
@@ -64,7 +64,6 @@ async function processMedia(mediaId: string, supabase: any): Promise<string | nu
     const arrayBuffer = await mediaRes.arrayBuffer();
 
     // 3. Upload to Supabase 'whatsapp_media' private bucket
-    // Extension mapping for common types
     let fileExt = 'bin';
     if (mimeType.includes('jpeg')) fileExt = 'jpg';
     else if (mimeType.includes('png')) fileExt = 'png';
@@ -72,11 +71,11 @@ async function processMedia(mediaId: string, supabase: any): Promise<string | nu
     else if (mimeType.includes('pdf')) fileExt = 'pdf';
     else if (mimeType.includes('audio')) fileExt = 'mp3';
     else if (mimeType.includes('video')) fileExt = 'mp4';
-    else fileExt = mimeType.split('/')[1] || 'bin';
+    else fileExt = (mimeType.split('/')[1] || 'bin').split(';')[0];
 
-    const filePath = `${crypto.randomUUID()}.${fileExt}`;
+    const filePath = `inbound/${crypto.randomUUID()}.${fileExt}`;
 
-    const { data, error } = await supabase.storage
+    const { error } = await supabase.storage
       .from('whatsapp_media')
       .upload(filePath, arrayBuffer, {
         contentType: mimeType,
@@ -87,7 +86,7 @@ async function processMedia(mediaId: string, supabase: any): Promise<string | nu
       return null;
     }
 
-    return filePath;
+    return { mediaPath: filePath, mimeType };
   } catch (err) {
     console.error("Media processing error:", err);
     return null;
@@ -146,46 +145,73 @@ export default {
         const value = change?.value;
 
         // Handle message status updates (sent, delivered, read, failed)
-        if (value && value.statuses) {
+        if (value && Array.isArray(value.statuses)) {
           for (const statusObj of value.statuses) {
-             const { id, status } = statusObj;
-             // Find matching message where the raw payload id matches this status id.
-             // Meta status ids match the original message ids.
-             // We stored the whatsapp message ID inside raw_payload -> "messages" -> "id", 
-             // but for outbound messages we might have stored it elsewhere.
-             // Since we didn't add a specific column for the meta message ID previously, we will try to update it using raw_payload matching or just log it.
-             console.log(`Status update: ${id} -> ${status}`);
+            const metaMessageId = statusObj?.id;
+            const msgStatus = statusObj?.status;
+            if (!metaMessageId || !["sent", "delivered", "read", "failed"].includes(msgStatus)) {
+              continue;
+            }
+
+            const eventTs = statusObj.timestamp
+              ? new Date(Number(statusObj.timestamp) * 1000).toISOString()
+              : new Date().toISOString();
+
+            const updatePayload: Record<string, unknown> = { status: msgStatus };
+            if (msgStatus === "delivered") updatePayload.delivered_at = eventTs;
+            if (msgStatus === "read") updatePayload.read_at = eventTs;
+
+            const { error: statusErr } = await supabase
+              .from("whatsapp_messages")
+              .update(updatePayload)
+              .eq("meta_message_id", metaMessageId);
+
+            if (statusErr) {
+              console.error(`Failed to update status for ${metaMessageId}:`, statusErr);
+            } else {
+              console.log(`Status update applied: ${metaMessageId} -> ${msgStatus}`);
+            }
           }
         }
 
         if (value && value.messages && Array.isArray(value.messages)) {
           for (const message of value.messages) {
-            const messageId = message.id;
-            let rawPhone = message.from || message.from_user_id || "Unknown";
-            // Normalize phone number (digits only)
+            const messageId = message.id || null;
+            const rawPhone = message.from || message.from_user_id || "Unknown";
             const senderPhone = rawPhone.replace(/\D/g, '');
             
             const contact = value.contacts?.find((c: any) => c.wa_id === rawPhone || c.wa_id === senderPhone) || value.contacts?.[0];
             const senderName = contact?.profile?.name || "Unknown Sender";
             const messageType = message.type || "text";
             let messageBody = "";
-            let mediaPath = null;
+            let mediaPath: string | null = null;
+            let mediaMime: string | null = null;
+            let mediaFilename: string | null = null;
+            let caption: string | null = null;
+            let interactivePayload: any = null;
 
             if (messageType === "text") {
               messageBody = message.text?.body || "";
             } else if (messageType === "interactive") {
+              interactivePayload = message.interactive || null;
               messageBody = message.interactive?.button_reply?.title || message.interactive?.list_reply?.title || "[Interactive]";
             } else if (messageType === "button") {
               messageBody = message.button?.text || "[Button]";
-            } else if (["image", "document", "audio", "video"].includes(messageType)) {
-              // Handle Media
+            } else if (["image", "document", "audio", "video", "sticker"].includes(messageType)) {
               const mediaObj = message[messageType];
+              caption = mediaObj?.caption || null;
+              mediaMime = mediaObj?.mime_type || null;
+              mediaFilename = mediaObj?.filename || null;
               messageBody = `[${messageType.toUpperCase()} MEDIA]`;
-              if (mediaObj?.caption) {
-                messageBody += `\nCaption: ${mediaObj.caption}`;
+              if (caption) {
+                messageBody += `\nCaption: ${caption}`;
               }
               if (mediaObj?.id) {
-                mediaPath = await processMedia(mediaObj.id, supabase);
+                const uploaded = await processMedia(mediaObj.id, supabase);
+                if (uploaded) {
+                  mediaPath = uploaded.mediaPath;
+                  if (!mediaMime) mediaMime = uploaded.mimeType;
+                }
               }
             } else {
               messageBody = `[${messageType} message]`;
@@ -202,6 +228,11 @@ export default {
                 message_type: messageType,
                 raw_payload: body,
                 media_path: mediaPath,
+                media_mime: mediaMime,
+                media_filename: mediaFilename,
+                caption,
+                meta_message_id: messageId,
+                interactive_payload: interactivePayload,
                 status: 'received'
               });
 

@@ -64,8 +64,13 @@ export const createProductVariantSchema = z
         weight_label: requiredShortText(),
         price: nonNegativeMoney(),
         mrp: nonNegativeMoney().nullable().optional(),
+        cost_price: z.preprocess((v) => (v === '' ? null : v), nonNegativeMoney().nullable().optional()),
         stock_quantity: nonNegativeInt().default(0),
+        low_stock_threshold: nonNegativeInt().default(10),
         sku: z.string().max(100).nullable().optional(),
+        batch_number: z.string().trim().max(100).nullable().optional(),
+        manufacturing_date: z.string().trim().max(40).nullable().optional(),
+        expiry_date: z.string().trim().max(40).nullable().optional(),
         is_active: z.boolean().default(true),
     })
     .refine((data) => data.mrp === undefined || data.mrp === null || data.mrp >= data.price, {
@@ -78,8 +83,13 @@ export const updateProductVariantSchema = z
         weight_label: requiredShortText().optional(),
         price: nonNegativeMoney().optional(),
         mrp: nonNegativeMoney().nullable().optional(),
+        cost_price: z.preprocess((v) => (v === '' ? null : v), nonNegativeMoney().nullable().optional()),
         stock_quantity: nonNegativeInt().optional(),
+        low_stock_threshold: nonNegativeInt().optional(),
         sku: z.string().max(100).nullable().optional(),
+        batch_number: z.string().trim().max(100).nullable().optional(),
+        manufacturing_date: z.string().trim().max(40).nullable().optional(),
+        expiry_date: z.string().trim().max(40).nullable().optional(),
         is_active: z.boolean().optional(),
     })
     .refine(

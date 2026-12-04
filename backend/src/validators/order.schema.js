@@ -58,6 +58,14 @@ export const updateOrderSchema = z.object({
     shipping_details: z.record(z.any()).optional(),
 });
 
+/** PATCH /orders/:id/status body schema. */
+export const updateOrderStatusSchema = z.object({
+    status: orderStatusEnum,
+    note: z.string().max(2000).optional(),
+    tracking_number: z.string().max(200).nullable().optional(),
+    courier_name: z.string().max(200).nullable().optional(),
+});
+
 /** GET /orders query schema — pagination + status/customer_email/date-range filters. */
 export const listOrdersQuerySchema = paginationQuerySchema.extend({
     status: orderStatusEnum.optional(),

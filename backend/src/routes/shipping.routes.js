@@ -11,6 +11,9 @@ const router = Router();
 // ==========================================
 router.post('/orders/:orderId/create-shipment', requireAuth, requireAdmin, shippingController.createShipment);
 router.post('/orders/:orderId/create-reverse-shipment', requireAuth, requireAdmin, shippingController.createReverseShipment);
+router.post('/orders/:orderId/one-click-ship', requireAuth, requireAdmin, shippingController.oneClickShip);
+router.post('/orders/bulk-ship', requireAuth, requireAdmin, shippingController.bulkShip);
+router.post('/shipping/orders/bulk-ship', requireAuth, requireAdmin, shippingController.bulkShip);
 
 // ==========================================
 // Admin Shipments
@@ -29,7 +32,8 @@ router.get('/customer/orders/:orderId/tracking', requireAuth, shippingController
 // Webhooks (No Auth)
 // ==========================================
 // The :token segment is VELOCITY_WEBHOOK_SECRET — Velocity's webhooks are
-// unsigned, so the unguessable URL is the authentication.
+// unsigned, so the unguessable URL is the authentication (or HMAC header).
+router.post('/webhooks/velocity/shipment-status', handleVelocityWebhook);
 router.post('/webhooks/velocity/shipment-status/:token', handleVelocityWebhook);
 
 // ==========================================

@@ -1,0 +1,20 @@
+{
+  "name": "swadyum-mcp-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Swadyum OS MCP Server for AI-driven store operations (Orders, Shipping, Inventory, Products, Coupons, CRM, WhatsApp, Workflows)",
+  "main": "index.js",
+  "bin": {
+    "swadyum-mcp": "./index.js"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@supabase/supabase-js": "^2.45.0",
+    "dotenv": "^16.4.5",
+    "zod": "^3.23.8"
+  }
+}

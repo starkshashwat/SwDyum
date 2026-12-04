@@ -13,17 +13,19 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin } from '../middleware/requireAdmin.js';
 import { validate } from '../middleware/validate.js';
 import { idParamSchema } from '../validators/common.schema.js';
-import { moderateReviewSchema, listReviewsQuerySchema } from '../validators/review.schema.js';
+import { moderateReviewSchema, bulkModerateReviewsSchema, listReviewsQuerySchema } from '../validators/review.schema.js';
 import {
     listReviews,
     getReview,
     moderateReview,
+    bulkModerateReviews,
     deleteReview,
 } from '../controllers/reviews.controller.js';
 
 const router = Router();
 
 router.get('/', requireAuth, requireAdmin, validate(listReviewsQuerySchema, 'query'), listReviews);
+router.post('/bulk-moderate', requireAuth, requireAdmin, validate(bulkModerateReviewsSchema), bulkModerateReviews);
 router.get('/:id', requireAuth, requireAdmin, validate(idParamSchema, 'params'), getReview);
 
 // No POST — reviews are created by customers elsewhere (see controller comment).

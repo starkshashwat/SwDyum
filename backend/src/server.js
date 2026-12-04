@@ -44,6 +44,9 @@ import authRoutes from './routes/auth.routes.js';
 import uploadRoutes from './routes/upload.routes.js';
 import shippingRoutes from './routes/shipping.routes.js';
 import automationsRoutes from './routes/automations.routes.js';
+import settingsRoutes from './routes/settings.routes.js';
+import contactsRoutes from './routes/contacts.routes.js';
+import campaignsRoutes from './routes/campaigns.routes.js';
 import { shippingJobs } from './shipping/shippingJobs.js';
 import { startAutomationQueueWorker } from './workers/automationQueue.js';
 import { startCartAbandonmentWorker } from './workers/cartAbandonmentWorker.js';
@@ -74,7 +77,11 @@ app.use(
             // send no Origin header at all.
             if (!origin) return callback(null, true);
 
-            if (env.ALLOWED_ORIGINS.length === 0 || env.ALLOWED_ORIGINS.includes(origin)) {
+            if (!env.isProduction && env.ALLOWED_ORIGINS.length === 0) {
+                return callback(null, true);
+            }
+
+            if (env.ALLOWED_ORIGINS.includes(origin)) {
                 return callback(null, true);
             }
 
@@ -134,6 +141,9 @@ app.use('/api/orders', ordersRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/automations', automationsRoutes);
+app.use('/api/settings', settingsRoutes);
+app.use('/api/contacts', contactsRoutes);
+app.use('/api/campaigns', campaignsRoutes);
 app.use('/api', shippingRoutes);
 
 // ── 5. 404 handler — after all real routes, before the error handler ───────

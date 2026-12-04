@@ -1,228 +1,543 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  FileText,
+  Search,
+  Download,
+  Printer,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCw,
+  MessageCircle,
+  Sparkles,
+  IndianRupee,
+  AlertCircle,
+  CheckCircle2,
+} from 'lucide-react';
+import { toast } from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
-import { FileText, Search, Download, Printer, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
-import { format } from 'date-fns';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import { apiClient } from '../lib/apiClient';
+import {
+  formatINR,
+  shortId,
+  formatDateSafe,
+  formatPhone,
+} from '../lib/orderUtils';
+import {
+  generateGstInvoicePdf,
+  printDispatchPackPdf,
+  buildInvoiceFromOrder,
+} from '../lib/invoicePdf';
+import PageHeader from '../components/ui/PageHeader';
+import TabsBar from '../components/ui/TabsBar';
+import StatusBadge from '../components/ui/StatusBadge';
+import BreakdownStatCard from '../components/ui/BreakdownStatCard';
 
 const PAGE_SIZE = 20;
 
+const TAX_TABS = [
+  { id: 'all', label: 'All Invoices' },
+  { id: 'cgst_sgst', label: 'CGST + SGST' },
+  { id: 'igst', label: 'IGST' },
+  { id: 'bill_of_supply', label: 'Bill of Supply' },
+];
+
+function getTaxModeMeta(inv, businessState = 'Bihar') {
+  const explicit = (inv.tax_mode || '').toLowerCase();
+  const cgst = Number(inv.cgst_amount || 0);
+  const sgst = Number(inv.sgst_amount || 0);
+  const igst = Number(inv.igst_amount || 0);
+
+  if (explicit === 'igst' || igst > 0) {
+    return { mode: 'igst', label: 'IGST', tone: 'info' };
+  }
+  if (explicit === 'cgst_sgst' || cgst > 0 || sgst > 0) {
+    return { mode: 'cgst_sgst', label: 'CGST + SGST', tone: 'brand' };
+  }
+  if (inv.gst_number && Number(inv.tax || 0) > 0) {
+    const shipState = (inv.shipping_address?.state || '').trim().toLowerCase();
+    const orig = String(businessState || 'Bihar').trim().toLowerCase();
+    if (shipState && orig && shipState !== orig) {
+      return { mode: 'igst', label: 'IGST', tone: 'info' };
+    }
+    return { mode: 'cgst_sgst', label: 'CGST + SGST', tone: 'brand' };
+  }
+  return { mode: 'bill_of_supply', label: 'Bill of Supply', tone: 'neutral' };
+}
+
 export default function InvoicesList() {
   const [invoices, setInvoices] = useState([]);
+  const [allInvoicesMeta, setAllInvoicesMeta] = useState([]);
+  const [missingOrders, setMissingOrders] = useState([]);
+  const [ordersById, setOrdersById] = useState({});
+  const [storeSettings, setStoreSettings] = useState({});
+
   const [loading, setLoading] = useState(true);
+  const [generatingMissing, setGeneratingMissing] = useState(false);
+  const [activeTab, setActiveTab] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(0);
-  const [totalCount, setTotalCount] = useState(0);
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
 
-  useEffect(() => { fetchInvoices(); }, [page, searchTerm, dateFrom, dateTo]);
-
-  const fetchInvoices = async () => {
-    setLoading(true);
+  const fetchInvoicesAndGaps = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setLoading(true);
     try {
-      let query = supabase
-        .from('invoices')
-        .select('*', { count: 'exact' })
-        .order('created_at', { ascending: false });
+      const [invRes, paidOrdersRes, settingsRes] = await Promise.all([
+        supabase.from('invoices').select('*').order('created_at', { ascending: false }),
+        supabase
+          .from('orders')
+          .select('*, order_items(*)')
+          .in('status', ['Paid', 'Processing', 'Shipped', 'Delivered'])
+          .order('created_at', { ascending: false })
+          .limit(200),
+        supabase.from('store_settings').select('*').eq('id', 'default').maybeSingle(),
+      ]);
 
-      if (searchTerm.trim()) {
-        query = query.or(`invoice_number.ilike.%${searchTerm.trim()}%,order_id.ilike.%${searchTerm.trim()}%,customer_name.ilike.%${searchTerm.trim()}%`);
+      if (invRes.error) throw invRes.error;
+      const allInv = invRes.data || [];
+      const paidOrders = paidOrdersRes.data || [];
+      const settings = !settingsRes.error && settingsRes.data ? settingsRes.data : {};
+
+      setStoreSettings(settings);
+      setAllInvoicesMeta(allInv);
+
+      const orderLookup = {};
+      for (const o of paidOrders) {
+        orderLookup[o.id] = o;
       }
-      if (dateFrom) query = query.gte('invoice_date', new Date(dateFrom).toISOString());
-      if (dateTo) {
-        const end = new Date(dateTo); end.setHours(23,59,59,999);
-        query = query.lte('invoice_date', end.toISOString());
-      }
+      setOrdersById(orderLookup);
 
-      const from = page * PAGE_SIZE;
-      query = query.range(from, from + PAGE_SIZE - 1);
-
-      const { data, error, count } = await query;
-      if (error) throw error;
-      setInvoices(data || []);
-      setTotalCount(count || 0);
+      const invoicedOrderIds = new Set(allInv.map((i) => i.order_id));
+      const gaps = paidOrders.filter((o) => !invoicedOrderIds.has(o.id));
+      setMissingOrders(gaps);
+      setInvoices(allInv);
     } catch (err) {
       console.error('Error fetching invoices:', err);
+      toast.error(err.message || 'Failed to load invoices');
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) fetchInvoicesAndGaps(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchInvoicesAndGaps]);
+
+  const handleGenerateMissing = async () => {
+    if (missingOrders.length === 0) return;
+    try {
+      setGeneratingMissing(true);
+      let createdCount = 0;
+      let failedCount = 0;
+
+      for (const order of missingOrders) {
+        try {
+          await apiClient.post(`/orders/${order.id}/generate-invoice`, {});
+          createdCount += 1;
+        } catch (err) {
+          if (err.status === 404 || err.status === 0) {
+            const draftInv = buildInvoiceFromOrder(order, storeSettings);
+            const { error: insErr } = await supabase
+              .from('invoices')
+              .insert([{ ...draftInv, status: 'Issued' }]);
+            if (insErr) failedCount += 1;
+            else createdCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        }
+      }
+
+      if (createdCount > 0) {
+        toast.success(`Generated ${createdCount} missing GST invoice${createdCount === 1 ? '' : 's'}`);
+      }
+      if (failedCount > 0) {
+        toast.error(`${failedCount} order${failedCount === 1 ? '' : 's'} could not generate an invoice`);
+      }
+      fetchInvoicesAndGaps(true);
+    } finally {
+      setGeneratingMissing(false);
+    }
   };
 
-  const totalPages = Math.ceil(totalCount / PAGE_SIZE);
+  const gstSummary = useMemo(() => {
+    let totalAmount = 0;
+    let cgstSgstTotal = 0;
+    let igstTotal = 0;
+    let billOfSupplyTotal = 0;
+    const tabCounts = { all: allInvoicesMeta.length, cgst_sgst: 0, igst: 0, bill_of_supply: 0 };
 
-  const generatePDF = (inv) => {
-    const doc = new jsPDF();
-    
-    // Header
-    doc.setFontSize(22);
-    doc.setFont('helvetica', 'bold');
-    doc.text('SWADYUM', 14, 22);
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.text('Authentic Bihari Pickles', 14, 28);
-    
-    doc.setFontSize(16);
-    doc.setFont('helvetica', 'bold');
-    doc.text('TAX INVOICE', 140, 22);
-    
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Invoice #: ${inv.invoice_number}`, 140, 32);
-    doc.text(`Date: ${format(new Date(inv.invoice_date), 'dd MMM yyyy')}`, 140, 38);
-    doc.text(`Order #: ${inv.order_id}`, 140, 44);
-    if (inv.gst_number) doc.text(`GSTIN: ${inv.gst_number}`, 140, 50);
-    
-    // Customer
-    doc.setFont('helvetica', 'bold');
-    doc.text('Bill To:', 14, 52);
-    doc.setFont('helvetica', 'normal');
-    doc.text(inv.customer_name || '', 14, 58);
-    doc.text(inv.customer_email || '', 14, 64);
-    doc.text(inv.customer_phone || '', 14, 70);
-    
-    const billing = inv.billing_address || {};
-    const billAddr = [billing.address, billing.city, billing.state, billing.zip || billing.pin_code].filter(Boolean).join(', ');
-    if (billAddr) doc.text(billAddr, 14, 76);
-    
-    // Shipping Address
-    const shipping = inv.shipping_address || {};
-    const shipAddr = [shipping.address, shipping.city, shipping.state, shipping.zip || shipping.pin_code].filter(Boolean).join(', ');
-    if (shipAddr) {
-      doc.setFont('helvetica', 'bold');
-      doc.text('Ship To:', 110, 52);
-      doc.setFont('helvetica', 'normal');
-      doc.text(shipping.name || '', 110, 58);
-      doc.text(shipAddr, 110, 64, { maxWidth: 80 });
+    for (const inv of allInvoicesMeta) {
+      const amt = Number(inv.grand_total || 0);
+      totalAmount += amt;
+      const meta = getTaxModeMeta(inv, storeSettings?.business_state);
+      tabCounts[meta.mode] += 1;
+
+      if (meta.mode === 'cgst_sgst') {
+        const taxVal = Number(inv.cgst_amount || 0) + Number(inv.sgst_amount || 0) || Number(inv.tax || 0);
+        cgstSgstTotal += taxVal;
+      } else if (meta.mode === 'igst') {
+        const taxVal = Number(inv.igst_amount || 0) || Number(inv.tax || 0);
+        igstTotal += taxVal;
+      } else {
+        billOfSupplyTotal += amt;
+      }
     }
 
-    // Products table
-    const products = inv.product_details || [];
-    const tableData = products.map(p => [
-      p.name, p.sku || '', p.variant || '', p.quantity, `₹${p.unit_price}`, p.discount ? `₹${p.discount}` : '—', `₹${p.final_price}`
-    ]);
+    return { totalAmount, cgstSgstTotal, igstTotal, billOfSupplyTotal, tabCounts };
+  }, [allInvoicesMeta, storeSettings]);
 
-    doc.autoTable({
-      startY: 88,
-      head: [['Product', 'SKU', 'Variant', 'Qty', 'Price', 'Discount', 'Total']],
-      body: tableData,
-      theme: 'striped',
-      headStyles: { fillColor: [0, 0, 0], fontSize: 9 },
-      bodyStyles: { fontSize: 9 },
-      columnStyles: { 3: { halign: 'center' }, 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } }
+  const filteredInvoices = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return invoices.filter((inv) => {
+      const meta = getTaxModeMeta(inv, storeSettings?.business_state);
+      if (activeTab !== 'all' && meta.mode !== activeTab) return false;
+
+      if (dateFrom) {
+        const invDate = new Date(inv.invoice_date || inv.created_at);
+        if (invDate < new Date(dateFrom)) return false;
+      }
+      if (dateTo) {
+        const end = new Date(dateTo);
+        end.setHours(23, 59, 59, 999);
+        const invDate = new Date(inv.invoice_date || inv.created_at);
+        if (invDate > end) return false;
+      }
+
+      if (!q) return true;
+      return (
+        String(inv.invoice_number || '').toLowerCase().includes(q) ||
+        String(inv.order_id || '').toLowerCase().includes(q) ||
+        String(inv.customer_name || '').toLowerCase().includes(q) ||
+        String(inv.customer_phone || '').toLowerCase().includes(q)
+      );
     });
+  }, [invoices, activeTab, searchTerm, dateFrom, dateTo, storeSettings]);
 
-    const finalY = doc.lastAutoTable.finalY + 10;
+  const totalPages = Math.max(1, Math.ceil(filteredInvoices.length / PAGE_SIZE));
+  const pagedInvoices = filteredInvoices.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
-    // Summary
-    doc.setFontSize(10);
-    doc.text(`Subtotal:`, 140, finalY); doc.text(`₹${inv.subtotal}`, 185, finalY, { align: 'right' });
-    if (inv.discount > 0) { doc.text(`Discount:`, 140, finalY + 6); doc.text(`-₹${inv.discount}`, 185, finalY + 6, { align: 'right' }); }
-    doc.text(`Shipping:`, 140, finalY + 12); doc.text(`₹${inv.shipping_charges}`, 185, finalY + 12, { align: 'right' });
-    if (inv.tax > 0) { doc.text(`Tax:`, 140, finalY + 18); doc.text(`₹${inv.tax}`, 185, finalY + 18, { align: 'right' }); }
-    
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    const totalY = finalY + (inv.tax > 0 ? 28 : 22);
-    doc.text(`Grand Total:`, 140, totalY); doc.text(`₹${inv.grand_total}`, 185, totalY, { align: 'right' });
-
-    // Footer
-    doc.setFontSize(8);
-    doc.setFont('helvetica', 'normal');
-    doc.text('Thank you for your purchase! | www.swadyum.com', 14, 280);
-
-    doc.save(`${inv.invoice_number}.pdf`);
+  const handleDownloadPdf = (inv) => {
+    generateGstInvoicePdf(inv, storeSettings);
+    toast.success(`Downloaded ${inv.invoice_number || 'invoice'}.pdf`);
   };
 
-  const handlePrint = (inv) => {
-    generatePDF(inv);
+  const handlePrintDispatchPack = async (inv) => {
+    let order = ordersById[inv.order_id];
+    if (!order && inv.order_id) {
+      const { data } = await supabase
+        .from('orders')
+        .select('*, order_items(*)')
+        .eq('id', inv.order_id)
+        .maybeSingle();
+      if (data) order = data;
+    }
+    printDispatchPackPdf(order || inv, null, inv, storeSettings);
+    toast.success(`Dispatch pack ready for #${shortId(inv.order_id)}`);
   };
+
+  const handleWhatsAppShare = (inv) => {
+    const phone = formatPhone(inv.customer_phone);
+    if (!phone) {
+      toast.error('Customer phone number missing on invoice');
+      return;
+    }
+    const text = `Hi ${inv.customer_name || 'Customer'}, here is your Swadyum invoice ${inv.invoice_number} for Order #${shortId(inv.order_id)} totalling ${formatINR(inv.grand_total)}. Thank you for ordering authentic Bihari pickles!`;
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const tabsWithCounts = TAX_TABS.map((t) => ({
+    ...t,
+    badge: gstSummary.tabCounts[t.id] ?? 0,
+  }));
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Invoices</h1>
-          <p className="text-sm text-gray-500">{totalCount} invoice{totalCount !== 1 ? 's' : ''}</p>
+      <PageHeader
+        title="GST Invoices & Billing"
+        subtitle={`${allInvoicesMeta.length} invoice${allInvoicesMeta.length !== 1 ? 's' : ''} issued · Origin State: ${storeSettings?.business_state || 'Bihar'}`}
+        icon={FileText}
+        actions={
+          <div className="flex items-center gap-2">
+            {missingOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={handleGenerateMissing}
+                disabled={generatingMissing}
+                className="inline-flex items-center gap-2 bg-[#e8a83a] hover:bg-[#d99726] text-[#112018] px-4 py-2 rounded-lg text-sm font-bold shadow-xs disabled:opacity-50 transition-colors"
+              >
+                <Sparkles className="w-4 h-4" />
+                {generatingMissing
+                  ? 'Generating…'
+                  : `Generate Missing (${missingOrders.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => fetchInvoicesAndGaps(true)}
+              className="sw-btn-secondary px-3"
+              title="Refresh invoices"
+            >
+              <RefreshCw className={`w-4 h-4 text-[#0a5a32] ${loading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        }
+      />
+
+      {/* Tier 1 GST Summary Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <BreakdownStatCard
+          title="Total Invoiced"
+          value={Math.round(gstSummary.totalAmount)}
+          formatCurrency
+          subtitle={`${allInvoicesMeta.length} GST / Bill of Supply docs`}
+          icon={IndianRupee}
+          defaultExpanded={false}
+          segments={[
+            { label: 'CGST+SGST Docs', value: gstSummary.tabCounts.cgst_sgst, color: '#0a5a32' },
+            { label: 'IGST Docs', value: gstSummary.tabCounts.igst, color: '#0284c7' },
+            { label: 'Bill of Supply', value: gstSummary.tabCounts.bill_of_supply, color: '#e8a83a' },
+          ]}
+        />
+
+        <BreakdownStatCard
+          title="CGST + SGST (Intra-State)"
+          value={Math.round(gstSummary.cgstSgstTotal)}
+          formatCurrency
+          subtitle={`${gstSummary.tabCounts.cgst_sgst} orders in ${storeSettings?.business_state || 'Bihar'}`}
+          delta={{ value: 'Intra-State', tone: 'positive' }}
+          icon={FileText}
+        />
+
+        <BreakdownStatCard
+          title="IGST (Inter-State)"
+          value={Math.round(gstSummary.igstTotal)}
+          formatCurrency
+          subtitle={`${gstSummary.tabCounts.igst} out-of-state orders`}
+          delta={{ value: 'Inter-State', tone: 'neutral' }}
+          icon={FileText}
+        />
+
+        <div
+          className={`sw-card p-4 flex flex-col justify-between border ${
+            missingOrders.length > 0 ? 'border-red-200 bg-red-50/60' : 'border-[#cbe0d3] bg-[#eaf3ee]/50'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#52645a]">
+                Missing Paid Order Invoices
+              </p>
+              <p className="text-2xl font-bold text-[#112018] mt-1.5">{missingOrders.length}</p>
+              <p className="text-xs text-[#52645a] mt-1">
+                {missingOrders.length > 0
+                  ? 'Paid orders without GST invoice record'
+                  : 'All paid orders have invoices'}
+              </p>
+            </div>
+            <div
+              className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                missingOrders.length > 0
+                  ? 'bg-red-100 text-[#dc2626] border-red-200'
+                  : 'bg-[#eaf3ee] text-[#0a5a32] border-[#cbe0d3]'
+              }`}
+            >
+              {missingOrders.length > 0 ? (
+                <AlertCircle className="w-4 h-4" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+            </div>
+          </div>
+
+          {missingOrders.length > 0 && (
+            <button
+              type="button"
+              onClick={handleGenerateMissing}
+              disabled={generatingMissing}
+              className="mt-3 w-full inline-flex items-center justify-center gap-1.5 bg-[#0a5a32] hover:bg-[#084727] text-white px-3 py-2 rounded-lg text-xs font-bold disabled:opacity-50 transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#e8a83a]" />
+              {generatingMissing ? 'Generating Missing…' : '1-Click Generate Missing'}
+            </button>
+          )}
         </div>
-        <button onClick={fetchInvoices} className="bg-white border border-gray-200 text-gray-700 px-3 py-2 rounded-md hover:bg-gray-50">
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-        </button>
       </div>
 
-      {/* Search & Filters */}
-      <div className="flex flex-col sm:flex-row gap-4 bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+      {/* Filter Tabs */}
+      <TabsBar
+        tabs={tabsWithCounts}
+        activeTab={activeTab}
+        onChange={(tabId) => {
+          setActiveTab(tabId);
+          setPage(0);
+        }}
+      />
+
+      {/* Search & Date Filters */}
+      <div className="flex flex-col sm:flex-row gap-3 sw-card p-4">
         <div className="flex-1 relative">
-          <Search className="w-5 h-5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input type="text" placeholder="Search by invoice #, order #, or customer..."
-            value={searchTerm} onChange={e => { setSearchTerm(e.target.value); setPage(0); }}
-            className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-black text-sm" />
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#52645a]" />
+          <input
+            type="text"
+            placeholder="Search by invoice #, order #, customer name, or phone…"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setPage(0);
+            }}
+            className="sw-input w-full pl-9 pr-4 py-2"
+          />
         </div>
-        <input type="date" value={dateFrom} onChange={e => { setDateFrom(e.target.value); setPage(0); }}
-          className="border border-gray-200 rounded-md px-3 py-2 text-sm" />
-        <input type="date" value={dateTo} onChange={e => { setDateTo(e.target.value); setPage(0); }}
-          className="border border-gray-200 rounded-md px-3 py-2 text-sm" />
+        <input
+          type="date"
+          value={dateFrom}
+          onChange={(e) => {
+            setDateFrom(e.target.value);
+            setPage(0);
+          }}
+          className="sw-input px-3 py-2"
+        />
+        <input
+          type="date"
+          value={dateTo}
+          onChange={(e) => {
+            setDateTo(e.target.value);
+            setPage(0);
+          }}
+          className="sw-input px-3 py-2"
+        />
       </div>
 
-      {/* Table */}
-      <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+      {/* Invoices Table */}
+      <div className="sw-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-gray-50 border-b border-gray-200 text-xs font-medium text-gray-500 uppercase tracking-wider">
+              <tr className="bg-[#f6f8f6] border-b border-[#e1ebe4] text-xs font-semibold text-[#52645a] uppercase tracking-wider">
                 <th className="p-4">Invoice #</th>
                 <th className="p-4">Order #</th>
                 <th className="p-4">Date</th>
                 <th className="p-4">Customer</th>
-                <th className="p-4">Grand Total</th>
-                <th className="p-4">Status</th>
+                <th className="p-4">Tax Type</th>
+                <th className="p-4 text-right">Tax</th>
+                <th className="p-4 text-right">Grand Total</th>
                 <th className="p-4 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-200 text-sm">
+            <tbody className="divide-y divide-[#e1ebe4] text-sm">
               {loading ? (
-                <tr><td colSpan="7" className="p-8 text-center text-gray-500"><RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />Loading...</td></tr>
-              ) : invoices.length === 0 ? (
-                <tr><td colSpan="7" className="p-8 text-center text-gray-500"><FileText className="w-8 h-8 mx-auto mb-2 text-gray-300" />No invoices found.</td></tr>
-              ) : invoices.map(inv => (
-                <tr key={inv.id} className="hover:bg-gray-50">
-                  <td className="p-4 font-mono font-medium text-gray-900">{inv.invoice_number}</td>
-                  <td className="p-4"><span className="text-xs bg-gray-100 px-2 py-1 rounded font-mono">{inv.order_id}</span></td>
-                  <td className="p-4 text-gray-500">{format(new Date(inv.invoice_date), 'dd MMM yyyy')}</td>
-                  <td className="p-4">
-                    <div className="font-medium text-gray-900">{inv.customer_name || 'Guest'}</div>
-                    <div className="text-xs text-gray-500">{inv.customer_email}</div>
-                  </td>
-                  <td className="p-4 font-semibold">₹{Number(inv.grand_total).toLocaleString('en-IN')}</td>
-                  <td className="p-4"><span className="px-2 py-0.5 text-xs font-medium rounded-full bg-green-100 text-green-800">{inv.status}</span></td>
-                  <td className="p-4 text-right">
-                    <div className="flex items-center justify-end gap-2">
-                      <button onClick={() => generatePDF(inv)} title="Download PDF"
-                        className="p-2 text-gray-400 hover:text-black rounded-md hover:bg-gray-100">
-                        <Download className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => handlePrint(inv)} title="Print Invoice"
-                        className="p-2 text-gray-400 hover:text-black rounded-md hover:bg-gray-100">
-                        <Printer className="w-4 h-4" />
-                      </button>
-                    </div>
+                <tr>
+                  <td colSpan="8" className="p-10 text-center text-[#52645a]">
+                    <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-[#0a5a32]" />
+                    Loading invoices…
                   </td>
                 </tr>
-              ))}
+              ) : pagedInvoices.length === 0 ? (
+                <tr>
+                  <td colSpan="8" className="p-10 text-center text-[#52645a]">
+                    <FileText className="w-8 h-8 mx-auto mb-2 text-[#52645a]/40" />
+                    No invoices match current filters.
+                  </td>
+                </tr>
+              ) : (
+                pagedInvoices.map((inv) => {
+                  const meta = getTaxModeMeta(inv, storeSettings?.business_state);
+                  const taxAmt =
+                    Number(inv.cgst_amount || 0) +
+                      Number(inv.sgst_amount || 0) +
+                      Number(inv.igst_amount || 0) || Number(inv.tax || 0);
+
+                  return (
+                    <tr key={inv.id} className="hover:bg-[#f6f8f6]/70">
+                      <td className="p-4 font-mono font-semibold text-[#112018]">
+                        {inv.invoice_number}
+                      </td>
+                      <td className="p-4">
+                        <span className="text-xs bg-[#f6f8f6] border border-[#e1ebe4] text-[#52645a] px-2 py-1 rounded font-mono">
+                          #{shortId(inv.order_id)}
+                        </span>
+                      </td>
+                      <td className="p-4 text-[#52645a]">
+                        {formatDateSafe(inv.invoice_date || inv.created_at, 'dd MMM yyyy')}
+                      </td>
+                      <td className="p-4">
+                        <div className="font-semibold text-[#112018]">{inv.customer_name || 'Guest'}</div>
+                        <div className="text-xs text-[#52645a]">
+                          {inv.customer_phone || inv.customer_email || '—'}
+                        </div>
+                      </td>
+                      <td className="p-4">
+                        <StatusBadge tone={meta.tone} label={meta.label} dot />
+                      </td>
+                      <td className="p-4 text-right text-[#52645a] tabular-nums">
+                        {formatINR(taxAmt)}
+                      </td>
+                      <td className="p-4 text-right font-bold text-[#112018] tabular-nums">
+                        {formatINR(inv.grand_total)}
+                      </td>
+                      <td className="p-4 text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadPdf(inv)}
+                            title="Download GST Invoice PDF"
+                            className="p-2 text-[#52645a] hover:text-[#0a5a32] rounded-lg hover:bg-[#eaf3ee] transition-colors"
+                          >
+                            <Download className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePrintDispatchPack(inv)}
+                            title="Print Dispatch Pack + Invoice"
+                            className="p-2 text-[#52645a] hover:text-[#0a5a32] rounded-lg hover:bg-[#eaf3ee] transition-colors"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleWhatsAppShare(inv)}
+                            title="Share via WhatsApp"
+                            className="p-2 text-[#52645a] hover:text-[#0a5a32] rounded-lg hover:bg-[#eaf3ee] transition-colors"
+                          >
+                            <MessageCircle className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
 
         {totalPages > 1 && (
-          <div className="flex items-center justify-between px-4 py-3 border-t border-gray-200 bg-gray-50">
-            <p className="text-sm text-gray-500">Page {page + 1} of {totalPages}</p>
+          <div className="flex items-center justify-between px-4 py-3 border-t border-[#e1ebe4] bg-[#f6f8f6]">
+            <p className="text-sm text-[#52645a]">
+              Page {page + 1} of {totalPages} ({filteredInvoices.length} total)
+            </p>
             <div className="flex gap-2">
-              <button onClick={() => setPage(p => Math.max(0, p-1))} disabled={page === 0}
-                className="px-3 py-1.5 border border-gray-200 rounded-md text-sm disabled:opacity-40 hover:bg-white">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                disabled={page === 0}
+                className="sw-btn-secondary px-3 py-1.5 disabled:opacity-40"
+              >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <button onClick={() => setPage(p => Math.min(totalPages-1, p+1))} disabled={page >= totalPages-1}
-                className="px-3 py-1.5 border border-gray-200 rounded-md text-sm disabled:opacity-40 hover:bg-white">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                disabled={page >= totalPages - 1}
+                className="sw-btn-secondary px-3 py-1.5 disabled:opacity-40"
+              >
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>

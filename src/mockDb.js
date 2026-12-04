@@ -204,7 +204,7 @@ export const mockDb = {
         headers['Authorization'] = `Bearer ${sessionToken}`;
       }
 
-      const response = await fetch('https://dligrptvajjsbzlcpjsk.supabase.co/functions/v1/whatsapp-auth', {
+      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL || 'https://ceuznnboztasukqnwrcq.supabase.co'}/functions/v1/whatsapp-auth`, {
         method: 'POST',
         headers,
         body: JSON.stringify({

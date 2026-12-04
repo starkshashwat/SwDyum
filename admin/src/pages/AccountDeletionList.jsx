@@ -1,21 +1,23 @@
-import React, { useState, useEffect } from 'react';
-import { ShieldAlert, CheckCircle, Clock, Search, Trash2 } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { ShieldAlert, Search, Trash2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import PageHeader from '../components/ui/PageHeader';
+import StatusBadge from '../components/ui/StatusBadge';
 
-const AccountDeletionList = () => {
+const AccountDeletionList = ({ embedded = false }) => {
   const [requests, setRequests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [search, setSearch] = useState('');
 
-  const fetchRequests = async () => {
+  const fetchRequests = useCallback(async (showSpinner = true) => {
     try {
-      setLoading(true);
+      if (showSpinner) setLoading(true);
       const { data, error: err } = await supabase
         .from('account_deletion_requests')
         .select('*')
         .order('requested_at', { ascending: false });
-      
+
       if (err) throw err;
       setRequests(data || []);
     } catch (err) {
@@ -24,10 +26,27 @@ const AccountDeletionList = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchRequests();
+    let cancelled = false;
+    (async () => {
+      const { data, error: err } = await supabase
+        .from('account_deletion_requests')
+        .select('*')
+        .order('requested_at', { ascending: false });
+      if (cancelled) return;
+      if (err) {
+        console.error(err);
+        setError(err.message);
+      } else {
+        setRequests(data || []);
+      }
+      setLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleProcessRequest = async (id, userId) => {
@@ -46,7 +65,7 @@ const AccountDeletionList = () => {
           address: null,
           city: null,
           state: null,
-          zip: null
+          zip: null,
         })
         .eq('id', userId);
 
@@ -57,13 +76,13 @@ const AccountDeletionList = () => {
         .from('account_deletion_requests')
         .update({
           status: 'Processed',
-          processed_at: new Date().toISOString()
+          processed_at: new Date().toISOString(),
         })
         .eq('id', id);
 
       if (reqError) throw reqError;
 
-      // Note: Full auth user deletion is typically done via Supabase Admin API 
+      // Note: Full auth user deletion is typically done via Supabase Admin API
       // or edge function with service role. Here we do anonymization which preserves
       // order history constraints.
 
@@ -75,97 +94,96 @@ const AccountDeletionList = () => {
     }
   };
 
-  const filteredRequests = requests.filter(req => 
-    req.email?.toLowerCase().includes(search.toLowerCase()) || 
-    req.phone?.includes(search)
+  const filteredRequests = requests.filter(
+    (req) =>
+      req.email?.toLowerCase().includes(search.toLowerCase()) ||
+      req.phone?.includes(search)
   );
 
   return (
-    <div className="p-6">
-      <div className="flex justify-between items-center mb-6">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Data Deletion Requests</h1>
-          <p className="text-gray-500">Manage user account deletion requests (Meta/WhatsApp compliance).</p>
-        </div>
-      </div>
+    <div className={embedded ? 'space-y-4' : 'space-y-6'}>
+      {!embedded && (
+        <PageHeader
+          title="Data Deletion Requests"
+          subtitle="Manage user account deletion requests (Meta/WhatsApp compliance)."
+          icon={ShieldAlert}
+        />
+      )}
 
       {error && (
-        <div className="mb-4 p-4 bg-red-50 text-red-700 rounded-lg flex items-center gap-2">
-          <ShieldAlert size={20} />
+        <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-xl flex items-center gap-2 text-sm">
+          <ShieldAlert size={18} />
           {error}
         </div>
       )}
 
-      <div className="bg-white rounded-lg shadow border border-gray-100 overflow-hidden">
-        <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-          <div className="relative w-64">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={18} />
+      <div className="bg-white rounded-xl shadow-sm border border-[#e1ebe4] overflow-hidden">
+        <div className="p-4 border-b border-[#e1ebe4] flex flex-col sm:flex-row justify-between sm:items-center gap-3 bg-[#f6f8f6]">
+          <div className="relative w-full sm:w-72">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-[#52645a]" size={16} />
             <input
               type="text"
               placeholder="Search email or phone..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="pl-10 pr-4 py-2 w-full border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-green-500"
+              className="sw-input pl-9 pr-4 py-2 w-full"
             />
           </div>
-          <div className="text-sm text-gray-500">
-            {filteredRequests.length} Requests
+          <div className="text-sm font-medium text-[#52645a]">
+            {filteredRequests.length} Request{filteredRequests.length === 1 ? '' : 's'}
           </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left">
-            <thead className="bg-gray-50 text-gray-500 text-sm uppercase">
+            <thead className="bg-[#f6f8f6] text-[#52645a] text-xs font-semibold uppercase tracking-wider border-b border-[#e1ebe4]">
               <tr>
-                <th className="px-6 py-3 font-medium">User Email</th>
-                <th className="px-6 py-3 font-medium">Phone</th>
-                <th className="px-6 py-3 font-medium">Requested At</th>
-                <th className="px-6 py-3 font-medium">Status</th>
-                <th className="px-6 py-3 font-medium text-right">Actions</th>
+                <th className="px-6 py-3">User Email</th>
+                <th className="px-6 py-3">Phone</th>
+                <th className="px-6 py-3">Requested At</th>
+                <th className="px-6 py-3">Status</th>
+                <th className="px-6 py-3 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-100">
+            <tbody className="divide-y divide-[#e1ebe4]">
               {loading ? (
                 <tr>
-                  <td colSpan="5" className="px-6 py-8 text-center text-gray-500">
+                  <td colSpan="5" className="px-6 py-8 text-center text-[#52645a] text-sm">
                     Loading requests...
                   </td>
                 </tr>
               ) : filteredRequests.length === 0 ? (
                 <tr>
-                  <td colSpan="5" className="px-6 py-8 text-center text-gray-500">
+                  <td colSpan="5" className="px-6 py-8 text-center text-[#52645a] text-sm">
                     No deletion requests found.
                   </td>
                 </tr>
               ) : (
                 filteredRequests.map((req) => (
-                  <tr key={req.id} className="hover:bg-gray-50">
+                  <tr key={req.id} className="hover:bg-[#f6f8f6]/70">
                     <td className="px-6 py-4">
-                      <div className="text-sm font-medium text-gray-900">{req.email || 'N/A'}</div>
-                      <div className="text-xs text-gray-500">ID: {req.user_id.substring(0, 8)}...</div>
+                      <div className="text-sm font-semibold text-[#112018]">{req.email || 'N/A'}</div>
+                      <div className="text-xs text-[#52645a]">ID: {req.user_id.substring(0, 8)}...</div>
                     </td>
-                    <td className="px-6 py-4 text-sm text-gray-600">{req.phone || 'N/A'}</td>
-                    <td className="px-6 py-4 text-sm text-gray-600">
+                    <td className="px-6 py-4 text-sm text-[#52645a]">{req.phone || 'N/A'}</td>
+                    <td className="px-6 py-4 text-sm text-[#52645a]">
                       {new Date(req.requested_at).toLocaleDateString()}
                     </td>
                     <td className="px-6 py-4">
                       {req.status === 'Pending' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800">
-                          <Clock size={12} /> Pending
-                        </span>
+                        <StatusBadge tone="warning" label="Pending" dot />
                       ) : (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
-                          <CheckCircle size={12} /> Processed
-                        </span>
+                        <StatusBadge tone="success" label="Processed" dot />
                       )}
                     </td>
                     <td className="px-6 py-4 text-right">
                       {req.status === 'Pending' && (
                         <button
+                          type="button"
                           onClick={() => handleProcessRequest(req.id, req.user_id)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-red-50 text-red-700 hover:bg-red-100 rounded-md text-sm font-medium transition-colors"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 rounded-lg text-xs font-semibold transition-colors"
                         >
-                          <Trash2 size={16} /> Process & Anonymize
+                          <Trash2 size={14} /> Process & Anonymize
                         </button>
                       )}
                     </td>

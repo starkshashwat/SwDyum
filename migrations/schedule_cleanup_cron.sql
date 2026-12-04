@@ -28,7 +28,7 @@ SELECT cron.schedule(
   '*/5 * * * *',
   $$
     SELECT net.http_post(
-      url := 'https://dligrptvajjsbzlcpjsk.functions.supabase.co/cleanup-pending-checkouts',
+      url := 'https://ceuznnboztasukqnwrcq.supabase.co/functions/v1/cleanup-pending-checkouts',
       headers := jsonb_build_object(
         'Authorization', 'Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'service_role_key'),
         'Content-Type', 'application/json'

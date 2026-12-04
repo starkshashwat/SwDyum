@@ -19,6 +19,13 @@ import { paginationQuerySchema, uuidSchema } from './common.schema.js';
 export const moderateReviewSchema = z.object({
     is_approved: z.boolean().optional(),
     is_featured: z.boolean().optional(),
+    admin_reply: z.string().trim().max(2000).nullable().optional(),
+    verified_purchase: z.boolean().optional(),
+});
+
+export const bulkModerateReviewsSchema = z.object({
+    ids: z.array(uuidSchema).min(1, 'Provide at least one review ID.').max(100),
+    is_approved: z.boolean(),
 });
 
 /** GET /reviews query schema — pagination + product_id + is_approved filter. */

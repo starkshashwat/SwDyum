@@ -103,7 +103,7 @@ function AccountPage({ onNavigate, currentUser, setCurrentUser }) {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) throw new Error('Not authenticated');
 
-      const response = await fetch('https://dligrptvajjsbzlcpjsk.supabase.co/functions/v1/delete-account', {
+      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL || 'https://ceuznnboztasukqnwrcq.supabase.co'}/functions/v1/delete-account`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

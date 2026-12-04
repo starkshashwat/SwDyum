@@ -65,10 +65,9 @@ async function recordRejectedWebhook(rawBody, reason) {
 
 export const handleVelocityWebhook = asyncHandler(async (req, res) => {
     const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : JSON.stringify(req.body ?? {});
-    const signature = req.headers['x-velocity-signature'] || req.headers['x-velocity-signature-256'];
 
-    // 1. Verify the signature BEFORE acknowledging or parsing anything.
-    if (!verifyVelocitySignature(rawBody, signature)) {
+    // 1. Verify the request token / signature BEFORE acknowledging or parsing anything.
+    if (!verifyVelocityRequest(req, rawBody)) {
         logger.warn('Invalid Velocity webhook signature');
         await recordRejectedWebhook(rawBody, 'Invalid Signature');
         return res.status(401).json({ error: 'Invalid signature' });

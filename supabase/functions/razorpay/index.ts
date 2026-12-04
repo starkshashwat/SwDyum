@@ -1,22 +1,9 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.31.0';
-
-// V19: Echo the request Origin so the frontend invoke works from any
-// deployment (production, www, preview, localhost). Webhook security is
-// still enforced via HMAC signature verification, not CORS.
-const ALLOWED_ORIGINS = [
-  'https://swadyum.store',
-  'https://www.swadyum.store',
-  'http://localhost:5173',
-  'http://localhost:4173',
-  'http://localhost:3000',
-];
+import { getCorsHeaders } from "../_shared/cors.ts";
 
 function corsHeaders(req: Request) {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-razorpay-signature",
-  };
+  return getCorsHeaders(req, ['x-razorpay-signature']);
 }
 
 async function triggerNotification(supabaseAdmin: any, eventType: string, orderData: any) {
@@ -178,10 +165,79 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 // Column names match the live schema (coupons.min_cart_value,
 // coupons.usage_limit, product_variants.price).
 // ====================================================================
-const FREE_SHIPPING_THRESHOLD = 799;
-const FLAT_SHIPPING_FEE = 50;
+const DEFAULT_FREE_SHIPPING_THRESHOLD = 799;
+const DEFAULT_FLAT_SHIPPING_FEE = 50;
 const MAX_QTY_PER_VARIANT = 20;
 const MAX_DISTINCT_ITEMS = 50;
+
+function round2(value: number): number {
+  return Number((Number(value) || 0).toFixed(2));
+}
+
+function buildInvoiceNumber(): string {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const suffix = String(Math.floor(1000 + Math.random() * 9000));
+  return `INV-${dateStr}-${suffix}`;
+}
+
+async function loadStoreSettings(supabaseAdmin: any) {
+  const { data: settings } = await supabaseAdmin
+    .from('store_settings')
+    .select(
+      'free_shipping_threshold, flat_shipping_fee, cod_enabled, cod_fee, gstin, fssai_number, default_hsn, business_state, gst_rate_percent'
+    )
+    .eq('id', 'default')
+    .maybeSingle();
+
+  return {
+    free_shipping_threshold: Number(settings?.free_shipping_threshold ?? DEFAULT_FREE_SHIPPING_THRESHOLD),
+    flat_shipping_fee: Number(settings?.flat_shipping_fee ?? DEFAULT_FLAT_SHIPPING_FEE),
+    cod_enabled: Boolean(settings?.cod_enabled ?? false),
+    cod_fee: Number(settings?.cod_fee ?? 0),
+    gstin: String(settings?.gstin || '').trim(),
+    fssai_number: String(settings?.fssai_number || '').trim() || null,
+    default_hsn: String(settings?.default_hsn || '20019000').trim(),
+    business_state: String(settings?.business_state || 'Bihar').trim().toLowerCase(),
+    gst_rate_percent: Number(settings?.gst_rate_percent ?? 12),
+  };
+}
+
+function computeGstFields(grandTotal: number, shippingAddress: any, billingAddress: any, settings: any) {
+  const gstin = settings.gstin;
+  const gstRate = settings.gst_rate_percent;
+  const shippingState = String(shippingAddress?.state || billingAddress?.state || '').trim().toLowerCase();
+
+  let taxMode = 'bill_of_supply';
+  let tax = 0;
+  let cgstAmount = 0;
+  let sgstAmount = 0;
+  let igstAmount = 0;
+
+  if (gstin) {
+    const totalTaxable = Math.max(0, grandTotal);
+    tax = gstRate > 0 ? round2((totalTaxable * gstRate) / (100 + gstRate)) : 0;
+
+    if (shippingState && settings.business_state && shippingState === settings.business_state) {
+      taxMode = 'cgst_sgst';
+      cgstAmount = round2(tax / 2);
+      sgstAmount = round2(tax - cgstAmount);
+    } else {
+      taxMode = 'igst';
+      igstAmount = tax;
+    }
+  }
+
+  return {
+    tax,
+    gst_number: gstin || null,
+    fssai_number: settings.fssai_number,
+    hsn_code: settings.default_hsn,
+    tax_mode: taxMode,
+    cgst_amount: cgstAmount,
+    sgst_amount: sgstAmount,
+    igst_amount: igstAmount,
+  };
+}
 
 interface PricedLine {
   product_id: string;
@@ -195,9 +251,31 @@ interface PricedLine {
   final_price: number;
 }
 
-async function priceOrderServerSide(supabaseAdmin: any, items: any[], couponCode?: string | null) {
+interface PricingContext {
+  customerId?: string | null;
+  customerEmail?: string | null;
+  customerPhone?: string | null;
+  paymentMethod?: string | null;
+}
+
+async function priceOrderServerSide(
+  supabaseAdmin: any,
+  items: any[],
+  couponCode?: string | null,
+  ctx: PricingContext = {}
+) {
   if (!Array.isArray(items) || items.length === 0) throw new Error('Cart is empty');
   if (items.length > MAX_DISTINCT_ITEMS) throw new Error('Too many distinct items in cart');
+
+  const settings = await loadStoreSettings(supabaseAdmin);
+
+  let codFee = 0;
+  if (String(ctx.paymentMethod || '').toUpperCase() === 'COD') {
+    if (!settings.cod_enabled) {
+      throw new Error('Cash on Delivery is currently disabled');
+    }
+    codFee = Math.max(0, settings.cod_fee);
+  }
 
   const lines: PricedLine[] = [];
   let subtotal = 0;
@@ -243,9 +321,9 @@ async function priceOrderServerSide(supabaseAdmin: any, items: any[], couponCode
     });
   }
 
-  // Coupon validation — entirely server-side, using live columns
-  // (min_cart_value / usage_limit; migrations name them differently).
+  // Coupon validation — entirely server-side
   let discount = 0;
+  let couponFreeShipping = false;
   let appliedCouponCode: string | null = null;
   const code = couponCode ? String(couponCode).trim().toUpperCase() : '';
   if (code) {
@@ -260,27 +338,91 @@ async function priceOrderServerSide(supabaseAdmin: any, items: any[], couponCode
     if (coupon.expiry_date && new Date(coupon.expiry_date) < new Date()) {
       throw new Error('This coupon has expired');
     }
-    if (coupon.min_cart_value && subtotal < coupon.min_cart_value) {
-      throw new Error(`Coupon requires a minimum order of ₹${coupon.min_cart_value}`);
+
+    const minOrderValue = Number(coupon.min_cart_value ?? coupon.min_order_value ?? 0);
+    if (minOrderValue > 0 && subtotal < minOrderValue) {
+      throw new Error(`Coupon requires a minimum order of ₹${minOrderValue}`);
     }
-    if (coupon.usage_limit && (coupon.times_used || 0) >= coupon.usage_limit) {
+
+    const usageLimit = coupon.usage_limit ?? coupon.max_uses ?? null;
+    const timesUsed = Number(coupon.times_used ?? coupon.used_count ?? 0);
+    if (usageLimit && timesUsed >= usageLimit) {
       throw new Error('This coupon has reached its usage limit');
     }
 
-    if (coupon.discount_type === 'percentage') {
-      discount = (subtotal * coupon.discount_value) / 100;
-      if (coupon.max_discount && discount > coupon.max_discount) discount = coupon.max_discount;
-    } else if (coupon.discount_type === 'fixed') {
-      discount = coupon.discount_value;
+    if (coupon.first_order_only) {
+      let priorCount = 0;
+      if (ctx.customerId) {
+        const { count } = await supabaseAdmin
+          .from('orders')
+          .select('id', { count: 'exact', head: true })
+          .eq('customer_id', ctx.customerId)
+          .in('status', ['Paid', 'Processing', 'Shipped', 'Delivered']);
+        priorCount = count || 0;
+      } else if (ctx.customerPhone || ctx.customerEmail) {
+        let q = supabaseAdmin
+          .from('orders')
+          .select('id', { count: 'exact', head: true })
+          .in('status', ['Paid', 'Processing', 'Shipped', 'Delivered']);
+        if (ctx.customerPhone && ctx.customerEmail) {
+          q = q.or(`customer_phone.eq.${ctx.customerPhone},customer_email.eq.${ctx.customerEmail}`);
+        } else if (ctx.customerPhone) {
+          q = q.eq('customer_phone', ctx.customerPhone);
+        } else if (ctx.customerEmail) {
+          q = q.eq('customer_email', ctx.customerEmail);
+        }
+        const { count } = await q;
+        priorCount = count || 0;
+      } else {
+        throw new Error('Please sign in or provide contact details to use this first-order coupon');
+      }
+
+      if (priorCount > 0) {
+        throw new Error('This coupon is valid on your first order only');
+      }
     }
-    discount = Math.max(0, Math.floor(discount));
+
+    if (coupon.per_user_limit && coupon.per_user_limit > 0) {
+      if (!ctx.customerId) {
+        throw new Error('Please sign in to use this coupon');
+      }
+      const { count: userUsageCount } = await supabaseAdmin
+        .from('coupon_usage')
+        .select('id', { count: 'exact', head: true })
+        .eq('coupon_id', coupon.id)
+        .eq('customer_id', ctx.customerId);
+
+      if ((userUsageCount || 0) >= coupon.per_user_limit) {
+        throw new Error('You have already reached the usage limit for this coupon');
+      }
+    }
+
+    if (coupon.discount_type === 'percentage') {
+      discount = (subtotal * Number(coupon.discount_value || 0)) / 100;
+      if (coupon.max_discount && discount > Number(coupon.max_discount)) {
+        discount = Number(coupon.max_discount);
+      }
+    } else if (coupon.discount_type === 'fixed') {
+      discount = Number(coupon.discount_value || 0);
+      if (coupon.max_discount && discount > Number(coupon.max_discount)) {
+        discount = Number(coupon.max_discount);
+      }
+    }
+
+    if (coupon.free_shipping) {
+      couponFreeShipping = true;
+    }
+
+    discount = Math.min(subtotal, Math.max(0, Math.floor(discount)));
     appliedCouponCode = coupon.code;
   }
 
-  const shipping = subtotal >= FREE_SHIPPING_THRESHOLD ? 0 : FLAT_SHIPPING_FEE;
-  const total = Math.max(0, subtotal - discount + shipping);
+  const shipping = couponFreeShipping
+    ? 0
+    : (subtotal >= settings.free_shipping_threshold ? 0 : settings.flat_shipping_fee);
+  const total = Math.max(0, subtotal - discount + shipping + codFee);
 
-  return { lines, subtotal, discount, shipping, total, couponCode: appliedCouponCode };
+  return { lines, subtotal, discount, shipping, codFee, total, couponCode: appliedCouponCode, settings };
 }
 
 // Resolve the caller's user id from the request JWT — never from the body.
@@ -500,8 +642,9 @@ async function _processOrder(supabaseAdmin: any, order: any, razorpayOrderId: st
     }
   }
 
-  // 8. Auto-generate invoice
-  const shippingDetails = order.shipping_details || {};
+  // 8. Auto-generate GST invoice
+  const shippingDetails = order.shipping_address || order.shipping_details || {};
+  const billingDetails = order.billing_details || order.billing_address || shippingDetails;
   const productDetails = items ? items.map((item: any) => ({
     name: item.product_name,
     sku: item.sku || '',
@@ -512,19 +655,32 @@ async function _processOrder(supabaseAdmin: any, order: any, razorpayOrderId: st
     final_price: item.total_price
   })) : [];
 
+  const settings = await loadStoreSettings(supabaseAdmin);
+  const gstFields = computeGstFields(Number(order.total || 0), shippingDetails, billingDetails, settings);
+  const shippingCharges = round2(Number(order.shipping_fee ?? order.shipping ?? 0));
+
   const { error: invoiceError } = await supabaseAdmin.from('invoices').insert([{
+    invoice_number: buildInvoiceNumber(),
     order_id: orderId,
+    customer_id: order.customer_id || null,
     invoice_date: new Date().toISOString(),
     customer_name: shippingDetails.name || order.customer_name || '',
     customer_email: shippingDetails.email || order.customer_email || '',
     customer_phone: shippingDetails.phone || order.customer_phone || '',
-    billing_address: order.billing_details || shippingDetails,
+    billing_address: billingDetails,
     shipping_address: shippingDetails,
     product_details: productDetails,
     subtotal: order.subtotal,
-    tax: 0, // Future ready
     discount: order.discount_amount || 0,
-    shipping_charges: order.shipping_fee || order.shipping || 0,
+    shipping_charges: shippingCharges,
+    tax: gstFields.tax,
+    gst_number: gstFields.gst_number,
+    fssai_number: gstFields.fssai_number,
+    hsn_code: gstFields.hsn_code,
+    tax_mode: gstFields.tax_mode,
+    cgst_amount: gstFields.cgst_amount,
+    sgst_amount: gstFields.sgst_amount,
+    igst_amount: gstFields.igst_amount,
     grand_total: order.total,
     status: 'Generated'
   }]);
@@ -777,8 +933,6 @@ serve(async (req) => {
           Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
         );
 
-        const priced = await priceOrderServerSide(supabaseAdmin, items, coupon_code);
-
         // Identity comes from the request JWT, never from the body.
         let customerId = await getUserIdFromRequest(req);
         if (customerId) {
@@ -786,6 +940,13 @@ serve(async (req) => {
             .from('profiles').select('id').eq('id', customerId).maybeSingle();
           if (!profile) customerId = null; // FK would fail — treat as guest
         }
+
+        const priced = await priceOrderServerSide(supabaseAdmin, items, coupon_code, {
+          customerId,
+          customerEmail: customer?.email ? String(customer.email).trim() : null,
+          customerPhone: customer?.phone ? String(customer.phone).trim() : null,
+          paymentMethod: body?.payment_method || 'Online / Razorpay',
+        });
 
         const rzpOrder = await createRazorpayOrder(priced.total, receipt);
 
@@ -864,6 +1025,136 @@ serve(async (req) => {
         console.error('create_order failed:', err);
         const message = err?.message || 'Failed to create Razorpay order';
         return new Response(JSON.stringify({ error: message }), {
+          status: 400, headers: { ...cors, 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    if (action === 'create_cod_order') {
+      try {
+        const supabaseAdmin = createClient(
+          Deno.env.get('SUPABASE_URL') ?? '',
+          Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+        );
+
+        let customerId = await getUserIdFromRequest(req);
+        if (customerId) {
+          const { data: profile } = await supabaseAdmin
+            .from('profiles').select('id').eq('id', customerId).maybeSingle();
+          if (!profile) customerId = null;
+        }
+
+        const priced = await priceOrderServerSide(supabaseAdmin, items, coupon_code, {
+          customerId,
+          customerEmail: customer?.email ? String(customer.email).trim() : null,
+          customerPhone: customer?.phone ? String(customer.phone).trim() : null,
+          paymentMethod: 'COD',
+        });
+
+        const orderId = `ORD-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const shippingDetails = customer ? {
+          name: String(customer.name || ''),
+          email: String(customer.email || ''),
+          phone: String(customer.phone || ''),
+          address: String(customer.address || ''),
+          city: String(customer.city || ''),
+          state: String(customer.state || ''),
+          zip: String(customer.zip || ''),
+        } : {};
+
+        const { data: orderRow, error: orderInsertError } = await supabaseAdmin.from('orders').insert([{
+          id: orderId,
+          customer_id: customerId,
+          customer_name: shippingDetails.name || null,
+          customer_email: shippingDetails.email || null,
+          customer_phone: shippingDetails.phone || null,
+          subtotal: priced.subtotal,
+          shipping_fee: priced.shipping,
+          cod_fee: priced.codFee,
+          discount_amount: priced.discount,
+          total: priced.total,
+          payment_method: 'COD',
+          shipping_details: shippingDetails,
+          billing_details: shippingDetails,
+          shipping: priced.shipping,
+          coupon_code: priced.couponCode,
+          items: items,
+          status: 'Pending',
+          payment_status: 'Pending',
+          order_status: 'Confirmed',
+          created_at: new Date().toISOString(),
+        }]).select().single();
+        if (orderInsertError) throw new Error(`Failed to create COD order: ${orderInsertError.message}`);
+
+        const { error: itemsInsertError } = await supabaseAdmin.from('order_items').insert(
+          priced.lines.map((line) => ({
+            order_id: orderId,
+            product_id: line.product_id,
+            variant_id: line.variant_id,
+            product_name: line.product_name,
+            weight_label: line.weight_label,
+            sku: line.sku,
+            quantity: line.quantity,
+            unit_price: line.unit_price,
+            total_price: line.total_price,
+            final_price: line.final_price,
+          }))
+        );
+        if (itemsInsertError) {
+          await supabaseAdmin.from('orders').delete().eq('id', orderId);
+          throw new Error(`Failed to create order items: ${itemsInsertError.message}`);
+        }
+
+        const gstFields = computeGstFields(priced.total, shippingDetails, shippingDetails, priced.settings);
+        await supabaseAdmin.from('invoices').insert([{
+          invoice_number: buildInvoiceNumber(),
+          order_id: orderId,
+          customer_id: customerId,
+          invoice_date: new Date().toISOString(),
+          customer_name: shippingDetails.name || '',
+          customer_email: shippingDetails.email || '',
+          customer_phone: shippingDetails.phone || '',
+          billing_address: shippingDetails,
+          shipping_address: shippingDetails,
+          product_details: priced.lines.map((line) => ({
+            name: line.product_name,
+            sku: line.sku || '',
+            variant: line.weight_label,
+            quantity: line.quantity,
+            unit_price: line.unit_price,
+            discount: 0,
+            final_price: line.total_price,
+          })),
+          subtotal: priced.subtotal,
+          discount: priced.discount,
+          shipping_charges: priced.shipping,
+          tax: gstFields.tax,
+          gst_number: gstFields.gst_number,
+          fssai_number: gstFields.fssai_number,
+          hsn_code: gstFields.hsn_code,
+          tax_mode: gstFields.tax_mode,
+          cgst_amount: gstFields.cgst_amount,
+          sgst_amount: gstFields.sgst_amount,
+          igst_amount: gstFields.igst_amount,
+          grand_total: priced.total,
+          status: 'Generated',
+        }]);
+
+        return new Response(JSON.stringify({
+          order_id: orderId,
+          order: orderRow,
+          totals: {
+            subtotal: priced.subtotal,
+            discount: priced.discount,
+            shipping: priced.shipping,
+            cod_fee: priced.codFee,
+            total: priced.total,
+          },
+        }), {
+          headers: { ...cors, 'Content-Type': 'application/json' },
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ error: err?.message || 'Failed to create COD order' }), {
           status: 400, headers: { ...cors, 'Content-Type': 'application/json' },
         });
       }

@@ -59,7 +59,6 @@ export default function RichTextEditor({ value, onChange, label, placeholder = '
         if (editor && value !== undefined && value !== editor.getHTML()) {
             editor.commands.setContent(value || '', { emitUpdate: false });
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [value, editor]);
 
     if (!editor) return null;

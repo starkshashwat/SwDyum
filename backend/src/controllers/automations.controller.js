@@ -110,52 +110,145 @@ export const getAutomation = asyncHandler(async (req, res) => {
 });
 
 export const createAutomation = asyncHandler(async (req, res) => {
-    const { name, trigger_event, status, steps } = req.body;
+    const {
+        name,
+        description,
+        trigger_event,
+        status,
+        steps,
+        canvas_nodes,
+        canvas_edges,
+        trigger_config,
+        conditions,
+    } = req.body;
+
+    let nodesToPersist = Array.isArray(canvas_nodes) ? canvas_nodes : [];
+    if ((trigger_config || conditions) && nodesToPersist.length > 0) {
+        nodesToPersist = nodesToPersist.map((n) =>
+            n.type === 'triggerNode' || n.id === 'trigger'
+                ? {
+                      ...n,
+                      data: {
+                          ...(n.data || {}),
+                          ...(trigger_config !== undefined ? { trigger_config } : {}),
+                          ...(conditions !== undefined ? { conditions } : {}),
+                      },
+                  }
+                : n
+        );
+    }
+
+    const insertPayload = {
+        name,
+        description: description ?? null,
+        trigger_event,
+        status: status || 'Draft',
+        version: 1,
+        canvas_nodes: nodesToPersist,
+        canvas_edges: Array.isArray(canvas_edges) ? canvas_edges : [],
+    };
 
     const { data: automation, error } = await supabaseAdmin
         .from('automations')
-        .insert({ name, trigger_event, status: status || 'Draft', version: 1 })
+        .insert(insertPayload)
         .select('*')
         .single();
     if (error) throw error;
 
-    if (steps && steps.length > 0) {
+    if (Array.isArray(steps) && steps.length > 0) {
         const stepsToInsert = steps.map((s, index) => ({
             automation_id: automation.id,
             automation_version: 1,
-            step_order: index + 1,
+            step_order: s.step_order || index + 1,
             step_type: s.step_type,
-            config: s.config || {}
+            config: s.config || {},
         }));
         await supabaseAdmin.from('automation_steps').insert(stepsToInsert);
     }
 
-    res.json({ data: automation });
+    res.status(201).json({ data: automation });
 });
 
 export const updateAutomation = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const { name, trigger_event, status, steps } = req.body;
+    const {
+        name,
+        description,
+        trigger_event,
+        status,
+        steps,
+        canvas_nodes,
+        canvas_edges,
+        trigger_config,
+        conditions,
+    } = req.body;
 
-    // Fetch current version
-    const { data: current } = await supabaseAdmin.from('automations').select('version').eq('id', id).single();
+    const { data: current } = await supabaseAdmin
+        .from('automations')
+        .select('version, canvas_nodes')
+        .eq('id', id)
+        .single();
     const newVersion = (current?.version || 1) + 1;
+
+    const updatePayload = {
+        version: newVersion,
+        updated_at: new Date().toISOString(),
+    };
+    if (name !== undefined) updatePayload.name = name;
+    if (description !== undefined) updatePayload.description = description;
+    if (trigger_event !== undefined) updatePayload.trigger_event = trigger_event;
+    if (status !== undefined) updatePayload.status = status;
+    if (Array.isArray(canvas_edges)) updatePayload.canvas_edges = canvas_edges;
+
+    if (Array.isArray(canvas_nodes)) {
+        updatePayload.canvas_nodes =
+            trigger_config || conditions
+                ? canvas_nodes.map((n) =>
+                      n.type === 'triggerNode' || n.id === 'trigger'
+                          ? {
+                                ...n,
+                                data: {
+                                    ...(n.data || {}),
+                                    ...(trigger_config !== undefined ? { trigger_config } : {}),
+                                    ...(conditions !== undefined ? { conditions } : {}),
+                                },
+                            }
+                          : n
+                  )
+                : canvas_nodes;
+    } else if ((trigger_config || conditions) && Array.isArray(current?.canvas_nodes) && current.canvas_nodes.length > 0) {
+        updatePayload.canvas_nodes = current.canvas_nodes.map((n) =>
+            n.type === 'triggerNode' || n.id === 'trigger'
+                ? {
+                      ...n,
+                      data: {
+                          ...(n.data || {}),
+                          ...(trigger_config !== undefined ? { trigger_config } : {}),
+                          ...(conditions !== undefined ? { conditions } : {}),
+                      },
+                  }
+                : n
+        );
+    }
 
     const { data: automation, error } = await supabaseAdmin
         .from('automations')
-        .update({ name, trigger_event, status, version: newVersion, updated_at: new Date().toISOString() })
+        .update(updatePayload)
         .eq('id', id)
         .select('*')
         .single();
-    if (error) throw error;
+    if (error) {
+        if (error.code === 'PGRST116') return res.status(404).json({ error: 'Automation not found.' });
+        throw error;
+    }
 
-    if (steps) {
+    if (Array.isArray(steps) && steps.length > 0) {
         const stepsToInsert = steps.map((s, index) => ({
             automation_id: automation.id,
             automation_version: newVersion,
-            step_order: index + 1,
+            step_order: s.step_order || index + 1,
             step_type: s.step_type,
-            config: s.config || {}
+            config: s.config || {},
         }));
         await supabaseAdmin.from('automation_steps').insert(stepsToInsert);
     }
@@ -163,24 +256,37 @@ export const updateAutomation = asyncHandler(async (req, res) => {
     res.json({ data: automation });
 });
 
+export const deleteAutomation = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { error } = await supabaseAdmin.from('automations').delete().eq('id', id);
+    if (error) throw error;
+    res.status(204).send();
+});
+
 export const duplicateAutomation = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    
-    // Fetch original
+
     const { data: original } = await resilientQuery(supabaseAdmin, {
         table: 'automations',
         select: '*, automation_steps(*)',
         single: true,
-        filters: (q) => q.eq('id', id)
+        filters: (q) => q.eq('id', id),
     });
+
+    if (!original) {
+        return res.status(404).json({ error: 'Automation not found.' });
+    }
 
     const { data: newAutomation, error } = await supabaseAdmin
         .from('automations')
-        .insert({ 
-            name: `${original.name} (Copy)`, 
-            trigger_event: original.trigger_event, 
-            status: 'Draft', 
-            version: 1 
+        .insert({
+            name: `${original.name} (Copy)`,
+            description: original.description ?? null,
+            trigger_event: original.trigger_event,
+            status: 'Draft',
+            version: 1,
+            canvas_nodes: Array.isArray(original.canvas_nodes) ? original.canvas_nodes : [],
+            canvas_edges: Array.isArray(original.canvas_edges) ? original.canvas_edges : [],
         })
         .select('*')
         .single();
@@ -188,18 +294,20 @@ export const duplicateAutomation = asyncHandler(async (req, res) => {
 
     if (original.automation_steps && original.automation_steps.length > 0) {
         const stepsToInsert = original.automation_steps
-            .filter(s => s.automation_version === original.version)
+            .filter((s) => s.automation_version === original.version)
             .map((s) => ({
                 automation_id: newAutomation.id,
                 automation_version: 1,
                 step_order: s.step_order,
                 step_type: s.step_type,
-                config: s.config
+                config: s.config,
             }));
-        await supabaseAdmin.from('automation_steps').insert(stepsToInsert);
+        if (stepsToInsert.length > 0) {
+            await supabaseAdmin.from('automation_steps').insert(stepsToInsert);
+        }
     }
 
-    res.json({ data: newAutomation });
+    res.status(201).json({ data: newAutomation });
 });
 
 // ----------------------------------------------------------------------------

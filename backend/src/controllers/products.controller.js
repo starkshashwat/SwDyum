@@ -228,10 +228,19 @@ export const getProductVariant = asyncHandler(async (req, res) => {
     res.json({ data });
 });
 
+function normalizeVariantPayload(body) {
+    const payload = { ...body };
+    for (const key of ['sku', 'batch_number', 'manufacturing_date', 'expiry_date']) {
+        if (payload[key] === '') payload[key] = null;
+    }
+    if (payload.cost_price === '') payload.cost_price = null;
+    return payload;
+}
+
 /** POST /products/:productId/variants — create a variant. Admin only. */
 export const createProductVariant = asyncHandler(async (req, res) => {
     const { productId } = req.params;
-    let payload = { ...req.body, product_id: productId };
+    let payload = { ...normalizeVariantPayload(req.body), product_id: productId };
     let { data, error } = await supabaseAdmin
         .from('product_variants')
         .insert(payload)
@@ -261,7 +270,7 @@ export const createProductVariant = asyncHandler(async (req, res) => {
 /** PUT/PATCH /products/:productId/variants/:id — update a variant. Admin only. */
 export const updateProductVariant = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    let payload = { ...req.body, updated_at: new Date().toISOString() };
+    let payload = { ...normalizeVariantPayload(req.body), updated_at: new Date().toISOString() };
 
     let { data, error } = await supabaseAdmin
         .from('product_variants')

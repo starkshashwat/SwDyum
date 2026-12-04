@@ -16,7 +16,7 @@
 // added to the categories table + category.schema.js on the backend.
 // ============================================================================
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
 import { ArrowLeft, Save, Loader2, Plus, Trash2, GripVertical } from 'lucide-react';
 import { supabase } from '../lib/supabase';
@@ -46,15 +46,8 @@ export default function CategoryEditor() {
   // their own endpoints — new pairings (no `id` yet) are created on save,
   // existing ones are updated/deleted individually via their own id.
   const [pairings, setPairings] = useState([]);
-  const [pairingsLoading, setPairingsLoading] = useState(false);
 
-  useEffect(() => {
-    if (isEditing) {
-      fetchCategory();
-    }
-  }, [id]);
-
-  const fetchCategory = async () => {
+  const fetchCategory = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
@@ -80,7 +73,15 @@ export default function CategoryEditor() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [id]);
+
+  useEffect(() => {
+    if (!isEditing) return undefined;
+    const timer = setTimeout(() => {
+      fetchCategory();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [fetchCategory, isEditing]);
 
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;

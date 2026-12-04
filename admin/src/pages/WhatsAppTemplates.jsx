@@ -1,28 +1,59 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { toast } from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
-import { Loader2, Megaphone, Plus, Search, Send } from 'lucide-react';
+import {
+  Loader2,
+  Megaphone,
+  Plus,
+  Send,
+  RefreshCw,
+  ExternalLink,
+  Search,
+  Image as ImageIcon,
+  FileText,
+  Video,
+  MousePointerClick,
+  Sliders,
+} from 'lucide-react';
+import PageHeader from '../components/ui/PageHeader';
+import StatusBadge from '../components/ui/StatusBadge';
+import EmptyState from '../components/ui/EmptyState';
 
-export default function WhatsAppTemplates() {
+const VARIABLE_PRESETS = [
+  { label: 'Customer Name', value: 'Aarav Kumar' },
+  { label: 'Order #', value: 'SWD-1042' },
+  { label: 'Tracking URL', value: 'https://swadyum.store/track?awb=VEL12345' },
+  { label: 'Coupon Code', value: 'SWADYUM15' },
+  { label: 'Amount', value: '₹899' },
+];
+
+function extractVariables(text) {
+  const matches = String(text || '').match(/\{\{\d+\}\}/g) || [];
+  return [...new Set(matches)].map((m) => m.replace(/[{}]/g, ''));
+}
+
+export default function WhatsAppTemplates({ embedded = false }) {
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState(null);
-  
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [testPhone, setTestPhone] = useState('');
   const [sending, setSending] = useState(false);
   const [activeTemplate, setActiveTemplate] = useState(null);
+  const [varMapByTemplate, setVarMapByTemplate] = useState({});
+  const [expandedVarHelperId, setExpandedVarHelperId] = useState(null);
 
-  useEffect(() => {
-    fetchTemplates();
-  }, []);
-
-  const fetchTemplates = async () => {
+  const loadTemplates = useCallback(async (isManualSync = false) => {
     try {
-      setLoading(true);
       setError(null);
+      if (isManualSync) setSyncing(true);
       const { data, error: fetchError } = await supabase.functions.invoke('whatsapp-templates', {
-        method: 'GET'
+        method: 'GET',
       });
-      
+
       if (fetchError) throw fetchError;
       if (data?.status === 'error') {
         if (data.code === 'MISSING_CREDENTIALS') {
@@ -31,191 +62,402 @@ export default function WhatsAppTemplates() {
         throw new Error(data.error);
       }
 
-      // Meta returns templates in data.data
-      setTemplates(data?.data || []);
+      const list = data?.data || [];
+      setTemplates(list);
+      if (isManualSync) {
+        toast.success(`Synced ${list.length} template(s) from Meta`);
+      }
     } catch (err) {
       console.error('Error fetching templates:', err);
-      setError(err.message === 'MISSING_CREDENTIALS' ? 'MISSING_CREDENTIALS' : (err.message || 'Failed to load templates from Meta API'));
+      setError(
+        err.message === 'MISSING_CREDENTIALS'
+          ? 'MISSING_CREDENTIALS'
+          : err.message || 'Failed to load templates from Meta API'
+      );
+      if (isManualSync) {
+        toast.error(err.message || 'Meta template sync failed');
+      }
     } finally {
       setLoading(false);
+      setSyncing(false);
     }
+  }, []);
+
+  const fetchTemplates = () => {
+    setLoading(true);
+    loadTemplates(true);
+  };
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadTemplates(false);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadTemplates]);
+
+  const setTemplateVar = (templateKey, varNum, val) => {
+    setVarMapByTemplate((prev) => ({
+      ...prev,
+      [templateKey]: {
+        ...(prev[templateKey] || {}),
+        [varNum]: val,
+      },
+    }));
   };
 
   const handleSendTest = async (template) => {
-    if (!testPhone) {
-      alert('Please enter a test phone number first.');
+    if (!testPhone.trim()) {
+      toast.error('Please enter a test phone number first.');
       return;
     }
-    
-    // Simplistic send - in reality you might need variables
+
+    const templateKey = template.id || template.name;
+    const customVars = varMapByTemplate[templateKey] || {};
+    const bodyText = template.components?.find((c) => c.type === 'BODY')?.text || '';
+    const vars = extractVariables(bodyText);
+
     const components = [];
-    const bodyText = template.components?.find(c => c.type === 'BODY')?.text || '';
-    const matches = bodyText.match(/\{\{\d+\}\}/g) || [];
-    if (matches.length > 0) {
+    if (vars.length > 0) {
       components.push({
         type: 'body',
-        parameters: matches.map(() => ({ type: 'text', text: '123456' }))
+        parameters: vars.map((v) => ({
+          type: 'text',
+          text: String(customVars[v] || `Sample_${v}`),
+        })),
       });
     }
 
     const templatePayload = {
       name: template.name,
-      language: {
-        code: template.language
-      },
-      components: components.length > 0 ? components : undefined
+      language: { code: template.language },
+      components: components.length > 0 ? components : undefined,
     };
-    
+
     try {
       setSending(true);
-      setActiveTemplate(template.id);
+      setActiveTemplate(templateKey);
       const { data, error: sendError } = await supabase.functions.invoke('send-whatsapp-message', {
         body: {
-          phone: testPhone,
+          phone: testPhone.trim(),
           type: 'template',
-          template: templatePayload
-        }
+          template: templatePayload,
+        },
       });
-      
+
       if (sendError) throw sendError;
       if (data?.status === 'error' || data?.error) {
         throw new Error(data.error || 'Failed to send template message');
       }
-      
-      alert('Template test message sent successfully!');
+
+      toast.success(`Test sent using "${template.name}"!`);
       setActiveTemplate(null);
     } catch (err) {
-      alert('Failed to send template: ' + (err.message || 'Unknown error'));
+      toast.error('Failed to send template: ' + (err.message || 'Unknown error'));
     } finally {
       setSending(false);
     }
   };
 
+  const filteredTemplates = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return templates.filter((t) => {
+      if (statusFilter !== 'ALL' && t.status !== statusFilter) return false;
+      if (q) {
+        const body = t.components?.find((c) => c.type === 'BODY')?.text || '';
+        return (
+          (t.name || '').toLowerCase().includes(q) ||
+          (t.category || '').toLowerCase().includes(q) ||
+          body.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [templates, searchQuery, statusFilter]);
+
+  const getStatusTone = (status) => {
+    if (status === 'APPROVED') return 'success';
+    if (status === 'REJECTED') return 'danger';
+    return 'warning';
+  };
+
+  const headerActions = (
+    <div className="flex flex-wrap items-center gap-2.5">
+      <button
+        type="button"
+        onClick={fetchTemplates}
+        disabled={syncing}
+        className="sw-btn-secondary"
+      >
+        <RefreshCw className={`w-4 h-4 text-[#0a5a32] ${syncing || loading ? 'animate-spin' : ''}`} />
+        Sync Meta
+      </button>
+      <a
+        href="https://business.facebook.com/wa/manage/message-templates/"
+        target="_blank"
+        rel="noreferrer"
+        className="sw-btn-primary"
+      >
+        <Plus className="w-4 h-4" />
+        Create in Meta
+        <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+      </a>
+    </div>
+  );
+
   return (
-    <div className="max-w-6xl mx-auto space-y-6">
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
-            <Megaphone className="w-6 h-6 text-green-600" />
-            WhatsApp Templates
-          </h1>
-          <p className="text-gray-500 mt-1">
-            Manage your Meta-approved message templates for notifications and campaigns.
-          </p>
+    <div className={embedded ? 'space-y-5' : 'max-w-6xl mx-auto space-y-6 pb-12'}>
+      {!embedded && (
+        <PageHeader
+          icon={Megaphone}
+          title="WhatsApp Templates"
+          subtitle="Manage your Meta-approved message templates with Header, Body, Footer, Button preview & variable mapping."
+          actions={headerActions}
+        />
+      )}
+
+      {/* Filter & Test Bar */}
+      <div className="sw-card p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row gap-3 lg:items-end justify-between">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1">
+            <div>
+              <label className="block text-xs font-semibold text-[#112018] mb-1">
+                Search Templates
+              </label>
+              <div className="relative">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#52645a]" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Name, category, or message text..."
+                  className="sw-input w-full pl-9 pr-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#112018] mb-1">
+                Test Phone Number
+              </label>
+              <input
+                type="text"
+                value={testPhone}
+                onChange={(e) => setTestPhone(e.target.value)}
+                placeholder="e.g. +91 9876543210"
+                className="sw-input w-full px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 justify-between">
+            <div className="inline-flex items-center gap-1 bg-[#f6f8f6] p-1 rounded-lg border border-[#e1ebe4]">
+              {['ALL', 'APPROVED', 'PENDING', 'REJECTED'].map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                    statusFilter === st
+                      ? 'bg-white text-[#0a5a32] shadow-xs border border-[#e1ebe4]'
+                      : 'text-[#52645a] hover:text-[#112018]'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+            {embedded && headerActions}
+          </div>
         </div>
-        <div className="flex gap-2">
-          <button 
-            onClick={fetchTemplates}
-            className="px-4 py-2 bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-medium text-sm transition-colors"
-          >
-            Refresh
-          </button>
-          <a 
-            href="https://business.facebook.com/wa/manage/message-templates/" 
-            target="_blank" 
-            rel="noreferrer"
-            className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 font-medium text-sm transition-colors flex items-center gap-2"
-          >
-            <Plus className="w-4 h-4" />
-            Create New Template
-          </a>
-        </div>
-      </div>
-      
-      {/* Test Bar */}
-      <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm flex flex-wrap gap-4 items-end">
-        <div className="flex-1 min-w-[200px]">
-          <label className="block text-sm font-medium text-gray-700 mb-1">Test Phone Number</label>
-          <input
-            type="text"
-            value={testPhone}
-            onChange={e => setTestPhone(e.target.value)}
-            placeholder="e.g. 9876543210"
-            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500 focus:border-green-500"
-          />
-        </div>
-        <p className="text-xs text-gray-500 max-w-sm mb-2">
-          Enter a phone number to send test messages from the template list below.
-        </p>
       </div>
 
       {loading ? (
-        <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-12 flex flex-col items-center justify-center text-gray-500">
-          <Loader2 className="w-8 h-8 animate-spin mb-4" />
-          <p>Fetching templates from Meta API...</p>
+        <div className="sw-card p-12 flex flex-col items-center justify-center text-[#52645a]">
+          <Loader2 className="w-8 h-8 animate-spin text-[#0a5a32] mb-3" />
+          <p className="text-sm font-medium">Syncing templates from Meta Cloud API...</p>
         </div>
       ) : error === 'MISSING_CREDENTIALS' ? (
-        <div className="bg-yellow-50 text-yellow-800 p-6 rounded-xl border border-yellow-200">
-          <h3 className="font-semibold mb-2">WhatsApp Credentials Missing</h3>
-          <p className="mb-2">We couldn't load your templates because the WhatsApp Business Account ID or Access Token is missing.</p>
-          <p className="text-sm">Please set the <strong>WHATSAPP_BUSINESS_ACCOUNT_ID</strong> in your Supabase project secrets and try again.</p>
-          <button onClick={fetchTemplates} className="mt-4 px-4 py-2 bg-white text-yellow-800 border border-yellow-200 rounded-md text-sm font-medium hover:bg-yellow-50">
+        <div className="bg-[#fef6e7] text-[#7a4f0c] p-6 rounded-2xl border border-[#f2d49b]">
+          <h3 className="font-semibold text-base mb-1.5">WhatsApp Credentials Missing</h3>
+          <p className="text-sm mb-2">
+            We could not load your templates because the WhatsApp Business Account ID or Access Token is missing.
+          </p>
+          <p className="text-xs">
+            Configure WhatsApp in <strong>Settings &rarr; Integration Vault</strong> or Supabase secrets and click Sync Meta.
+          </p>
+          <button type="button" onClick={fetchTemplates} className="sw-btn-secondary mt-4 text-xs">
             Check Again
           </button>
         </div>
       ) : error ? (
-        <div className="bg-red-50 text-red-700 p-6 rounded-xl border border-red-200">
-          <h3 className="font-semibold mb-2">Failed to load templates</h3>
-          <p>{error}</p>
-          <button onClick={fetchTemplates} className="mt-4 px-4 py-2 bg-white text-red-700 border border-red-200 rounded-md text-sm font-medium hover:bg-red-50">
+        <div className="bg-red-50 text-red-700 p-6 rounded-2xl border border-red-200">
+          <h3 className="font-semibold text-base mb-1.5">Failed to load templates</h3>
+          <p className="text-sm">{error}</p>
+          <button type="button" onClick={fetchTemplates} className="sw-btn-secondary mt-4 text-xs">
             Try Again
           </button>
         </div>
-      ) : templates.length === 0 ? (
-        <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-12 flex flex-col items-center justify-center text-gray-500 text-center">
-          <Megaphone className="w-12 h-12 mb-4 text-gray-300" />
-          <h3 className="text-lg font-medium text-gray-900 mb-1">No templates found</h3>
-          <p className="max-w-md mx-auto">
-            You don't have any approved WhatsApp templates yet. Create one in the Meta Business Manager.
-          </p>
-        </div>
+      ) : filteredTemplates.length === 0 ? (
+        <EmptyState
+          icon={Megaphone}
+          title="No templates found"
+          description="Adjust your search/status filter or create a new template in Meta Business Manager."
+        />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {templates.map(template => (
-            <div key={template.id} className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden flex flex-col">
-              <div className="p-4 border-b border-gray-100 flex justify-between items-start">
-                <div>
-                  <h3 className="font-bold text-gray-900 truncate max-w-[200px]" title={template.name}>
-                    {template.name}
-                  </h3>
-                  <div className="flex gap-2 mt-1">
-                    <span className="text-[10px] font-semibold tracking-wider text-gray-500 uppercase bg-gray-100 px-2 py-0.5 rounded-full">
-                      {template.category}
-                    </span>
-                    <span className="text-[10px] font-semibold tracking-wider text-gray-500 uppercase bg-gray-100 px-2 py-0.5 rounded-full">
-                      {template.language}
-                    </span>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {filteredTemplates.map((template) => {
+            const templateKey = template.id || template.name;
+            const headerComp = template.components?.find((c) => c.type === 'HEADER');
+            const bodyComp = template.components?.find((c) => c.type === 'BODY');
+            const footerComp = template.components?.find((c) => c.type === 'FOOTER');
+            const buttonsComp = template.components?.find((c) => c.type === 'BUTTONS');
+
+            const rawBody = bodyComp?.text || '';
+            const vars = extractVariables(rawBody);
+            const customVars = varMapByTemplate[templateKey] || {};
+            const previewBody = vars.reduce((acc, v) => {
+              const val = customVars[v];
+              return val ? acc.replaceAll(`{{${v}}}`, val) : acc;
+            }, rawBody);
+
+            const isHelperOpen = expandedVarHelperId === templateKey;
+
+            return (
+              <div key={templateKey} className="sw-card overflow-hidden flex flex-col">
+                {/* Header Metadata */}
+                <div className="p-4 border-b border-[#e1ebe4] flex justify-between items-start gap-2 bg-white">
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-[#112018] truncate" title={template.name}>
+                      {template.name}
+                    </h3>
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      <span className="text-[10px] font-semibold tracking-wider text-[#52645a] uppercase bg-[#f0f5f1] border border-[#e1ebe4] px-2 py-0.5 rounded-full">
+                        {template.category || 'UTILITY'}
+                      </span>
+                      <span className="text-[10px] font-semibold tracking-wider text-[#52645a] uppercase bg-[#f0f5f1] border border-[#e1ebe4] px-2 py-0.5 rounded-full">
+                        {template.language || 'en'}
+                      </span>
+                    </div>
                   </div>
+                  <StatusBadge tone={getStatusTone(template.status)} label={template.status} dot />
                 </div>
-                <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${
-                  template.status === 'APPROVED' ? 'bg-green-100 text-green-800' :
-                  template.status === 'REJECTED' ? 'bg-red-100 text-red-800' :
-                  'bg-yellow-100 text-yellow-800'
-                }`}>
-                  {template.status}
-                </span>
-              </div>
-              
-              <div className="p-4 flex-1 bg-gray-50 text-sm text-gray-700 whitespace-pre-wrap font-mono relative">
-                {template.components?.find(c => c.type === 'BODY')?.text || 'No body content'}
-              </div>
-              
-              <div className="p-4 border-t border-gray-100 bg-white">
-                <button
-                  onClick={() => handleSendTest(template)}
-                  disabled={sending || template.status !== 'APPROVED'}
-                  className="w-full flex justify-center items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 bg-white hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                >
-                  {sending && activeTemplate === template.id ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Send className="w-4 h-4" />
+
+                {/* Realistic WhatsApp Bubble Preview (Header / Body / Footer / Buttons) */}
+                <div className="p-4 flex-1 bg-[#f0f5f1] space-y-2">
+                  <div className="bg-white border border-[#cbe0d3] rounded-2xl rounded-tl-sm p-3 shadow-xs space-y-2">
+                    {headerComp && (
+                      <div className="pb-1.5 border-b border-[#e1ebe4]">
+                        {headerComp.format === 'TEXT' || !headerComp.format ? (
+                          <p className="text-xs font-bold text-[#112018]">
+                            {headerComp.text || '[Header]'}
+                          </p>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-[#eaf3ee] text-[#0a5a32] text-[11px] font-semibold">
+                            {headerComp.format === 'IMAGE' && <ImageIcon className="w-3.5 h-3.5" />}
+                            {headerComp.format === 'VIDEO' && <Video className="w-3.5 h-3.5" />}
+                            {headerComp.format === 'DOCUMENT' && <FileText className="w-3.5 h-3.5" />}
+                            {headerComp.format} HEADER
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <p className="text-xs text-[#112018] whitespace-pre-wrap leading-relaxed">
+                      {previewBody || 'No body content'}
+                    </p>
+
+                    {footerComp?.text && (
+                      <p className="text-[11px] text-[#52645a] pt-1 border-t border-[#e1ebe4]/70">
+                        {footerComp.text}
+                      </p>
+                    )}
+
+                    {buttonsComp?.buttons?.length > 0 && (
+                      <div className="pt-1.5 space-y-1">
+                        {buttonsComp.buttons.map((btn, idx) => (
+                          <div
+                            key={idx}
+                            className="w-full py-1.5 px-2.5 rounded-lg bg-[#f6f8f6] border border-[#e1ebe4] text-center text-[11px] font-semibold text-[#0a5a32] flex items-center justify-center gap-1"
+                          >
+                            <MousePointerClick className="w-3 h-3" />
+                            <span>{btn.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Quick Variable Mapping Helper */}
+                  {vars.length > 0 && (
+                    <div className="bg-white border border-[#e1ebe4] rounded-xl p-2.5 space-y-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedVarHelperId(isHelperOpen ? null : templateKey)
+                        }
+                        className="w-full flex items-center justify-between text-[11px] font-bold text-[#0a5a32]"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Sliders className="w-3.5 h-3.5" />
+                          Variable Mapping Helper ({vars.length})
+                        </span>
+                        <span>{isHelperOpen ? 'Hide' : 'Map'}</span>
+                      </button>
+
+                      {isHelperOpen && (
+                        <div className="space-y-2 pt-1.5 border-t border-[#e1ebe4]">
+                          {vars.map((v) => (
+                            <div key={v} className="space-y-1">
+                              <label className="block text-[10px] font-mono font-bold text-[#52645a]">
+                                Variable {`{{${v}}}`}
+                              </label>
+                              <input
+                                type="text"
+                                value={customVars[v] || ''}
+                                onChange={(e) => setTemplateVar(templateKey, v, e.target.value)}
+                                placeholder={`Sample for {{${v}}}`}
+                                className="sw-input w-full px-2 py-1 text-xs"
+                              />
+                              <div className="flex flex-wrap gap-1">
+                                {VARIABLE_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.label}
+                                    type="button"
+                                    onClick={() =>
+                                      setTemplateVar(templateKey, v, preset.value)
+                                    }
+                                    className="px-1.5 py-0.5 rounded bg-[#f6f8f6] hover:bg-[#eaf3ee] border border-[#e1ebe4] text-[10px] font-medium text-[#112018]"
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
-                  Send Test Message
-                </button>
+                </div>
+
+                {/* Footer Action */}
+                <div className="p-3.5 border-t border-[#e1ebe4] bg-white">
+                  <button
+                    type="button"
+                    onClick={() => handleSendTest(template)}
+                    disabled={sending || template.status !== 'APPROVED'}
+                    className="sw-btn-secondary w-full disabled:opacity-50 disabled:cursor-not-allowed text-xs"
+                  >
+                    {sending && activeTemplate === templateKey ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#0a5a32]" />
+                    ) : (
+                      <Send className="w-4 h-4 text-[#0a5a32]" />
+                    )}
+                    Send Test Message
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

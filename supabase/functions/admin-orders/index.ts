@@ -1,12 +1,19 @@
 import { serve } from "https://deno.land/std@0.192.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3"
+import { getCorsHeaders } from "../_shared/cors.ts"
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-}
+const ALLOWED_ORDER_UPDATE_FIELDS = [
+  'status',
+  'payment_status',
+  'tracking_number',
+  'courier_name',
+  'shipping_address',
+  'notes',
+  'updated_at',
+] as const
 
 serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req)
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
   }
@@ -27,20 +34,28 @@ serve(async (req) => {
       throw new Error(`Forbidden: Admin access required (Current role: ${profile?.role || 'none'})`)
     }
 
-    const supabaseAdmin = createClient(
-      Deno.env.get('SUPABASE_URL') ?? '',
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
-    )
-
     const { action, order_id, payload, status, note } = await req.json()
 
     if (!order_id) throw new Error('Missing order_id')
 
     if (action === 'update_order') {
-      // Direct update for arbitrary fields (like edit address)
+      const safeUpdate: Record<string, unknown> = {}
+      if (payload && typeof payload === 'object') {
+        for (const key of ALLOWED_ORDER_UPDATE_FIELDS) {
+          if (payload[key] !== undefined) {
+            safeUpdate[key] = payload[key]
+          }
+        }
+      }
+      safeUpdate.updated_at = new Date().toISOString()
+
+      if (Object.keys(safeUpdate).length <= 1) {
+        throw new Error('No permitted order fields provided for update')
+      }
+
       const { data, error } = await supabaseAdmin
         .from('orders')
-        .update({ ...payload, updated_at: new Date().toISOString() })
+        .update(safeUpdate)
         .eq('id', order_id)
         .select()
         .single()
@@ -64,12 +79,12 @@ serve(async (req) => {
       if (fetchError) throw fetchError
 
       // 2. Append tracking history
-      const history = originalOrder.tracking_history || []
+      const history = Array.isArray(originalOrder.tracking_history) ? [...originalOrder.tracking_history] : []
       if (note || status) {
          history.push({
              status: status || originalOrder.status,
              note: note || `Status updated to ${status}`,
-             date: new Date().toISOString()
+             timestamp: new Date().toISOString()
          })
       }
 
@@ -88,24 +103,36 @@ serve(async (req) => {
       if (error) throw error
 
       // 4. Trigger Automations if status changed
-      if (status && originalOrder.status !== status && data.customer_id) {
-          let eventType = null;
-          if (status === 'Shipped') eventType = 'order_shipped';
-          else if (status === 'Out for Delivery' || status === 'Out For Delivery') eventType = 'out_for_delivery';
-          else if (status === 'Delivered') eventType = 'order_delivered';
-          else if (status === 'Cancelled') eventType = 'order_cancelled';
-          else if (status === 'Refund Initiated') eventType = 'refund_initiated';
-          else if (status === 'Refunded') eventType = 'refund_completed';
+      if (status && originalOrder.status !== status) {
+          let eventName = null;
+          if (status === 'Paid') eventName = 'order_confirmed';
+          else if (status === 'Processing') eventName = 'order_processing';
+          else if (status === 'Shipped') eventName = 'order_shipped';
+          else if (status === 'Out for Delivery' || status === 'Out For Delivery') eventName = 'out_for_delivery';
+          else if (status === 'Delivered') eventName = 'order_delivered';
+          else if (status === 'Cancelled') eventName = 'order_cancelled';
+          else if (status === 'Refund Initiated') eventName = 'refund_initiated';
+          else if (status === 'Refunded') eventName = 'refund_completed';
 
-          if (eventType) {
-              const eventId = `${data.id}_${eventType}`
-              await supabaseAdmin.from('automation_events').insert({
-                  id: eventId,
-                  event_type: eventType,
-                  customer_id: data.customer_id,
+          if (eventName) {
+              try {
+                const eventId = `${data.id}_${eventName}`
+                const baseRow = {
+                  event_id: eventId,
+                  event_name: eventName,
+                  customer_id: data.customer_id || null,
                   payload: data,
-                  status: 'pending'
-              }).catch(err => console.error('Failed to trigger automation:', err))
+                  processed: false,
+                }
+                let { error: autoErr } = await supabaseAdmin
+                  .from('automation_events')
+                  .insert({ ...baseRow, order_id: data.id })
+                if (autoErr && (autoErr.code === 'PGRST204' || String(autoErr.message || '').includes('order_id'))) {
+                  await supabaseAdmin.from('automation_events').insert(baseRow)
+                }
+              } catch (err) {
+                console.error('Failed to trigger automation:', err)
+              }
           }
       }
 
@@ -117,7 +144,7 @@ serve(async (req) => {
 
     throw new Error('Unknown action')
 
-  } catch (err) {
+  } catch (err: any) {
     return new Response(JSON.stringify({ error: err.message }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 400,

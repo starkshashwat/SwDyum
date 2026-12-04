@@ -13,17 +13,28 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin } from '../middleware/requireAdmin.js';
 import { validate } from '../middleware/validate.js';
 import { idParamSchema } from '../validators/common.schema.js';
-import { updateOrderSchema, listOrdersQuerySchema } from '../validators/order.schema.js';
-import { listOrders, getOrder, updateOrder, getOrderStats } from '../controllers/orders.controller.js';
+import { updateOrderSchema, updateOrderStatusSchema, listOrdersQuerySchema } from '../validators/order.schema.js';
+import {
+    listOrders,
+    getOrder,
+    updateOrder,
+    updateOrderStatus,
+    getOrderStats,
+    getPipelineCounts,
+    generateOrderInvoice,
+} from '../controllers/orders.controller.js';
 
 const router = Router();
 
 router.get('/', requireAuth, requireAdmin, validate(listOrdersQuerySchema, 'query'), listOrders);
-// MUST be registered before /:id or "stats" parses as an order id.
+// MUST be registered before /:id or "stats" / "pipeline-counts" parses as an order id.
 router.get('/stats', requireAuth, requireAdmin, getOrderStats);
+router.get('/pipeline-counts', requireAuth, requireAdmin, getPipelineCounts);
 router.get('/:id', requireAuth, requireAdmin, validate(idParamSchema, 'params'), getOrder);
 
-// No POST — orders originate from checkout/webhooks, never admin-created.
+// No POST / — orders originate from checkout/webhooks, never admin-created.
+router.post('/:id/generate-invoice', requireAuth, requireAdmin, validate(idParamSchema, 'params'), generateOrderInvoice);
+router.patch('/:id/status', requireAuth, requireAdmin, validate(idParamSchema, 'params'), validate(updateOrderStatusSchema), updateOrderStatus);
 router.patch('/:id', requireAuth, requireAdmin, validate(idParamSchema, 'params'), validate(updateOrderSchema), updateOrder);
 // No PUT — PATCH is the only supported partial-update verb for orders, to
 // discourage accidentally overwriting fields with a full-replace semantic.

@@ -2,11 +2,7 @@ import { serve } from "https://deno.land/std@0.192.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3"
 import crypto from "node:crypto"
 import { Buffer } from "node:buffer"
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-}
+import { getCorsHeaders } from "../_shared/cors.ts"
 
 const VELOCITY_BASE_URL = Deno.env.get('VELOCITY_BASE_URL') || 'https://shazam.velocity.in'
 
@@ -16,7 +12,13 @@ const ALGORITHM = 'aes-256-gcm'
 const IV_LENGTH = 12
 
 function getEncryptionKey() {
-    const keyStr = Deno.env.get('CREDENTIAL_ENCRYPTION_KEY') || '32_char_super_secret_key_swadyum'
+    const keyStr = Deno.env.get('SHIPPING_ENCRYPTION_KEY') || Deno.env.get('CREDENTIAL_ENCRYPTION_KEY')
+    if (!keyStr) {
+        throw Object.assign(
+            new Error('Server misconfiguration: SHIPPING_ENCRYPTION_KEY or CREDENTIAL_ENCRYPTION_KEY is missing'),
+            { status: 500 }
+        )
+    }
     const key = Buffer.from(keyStr, 'utf-8')
     if (key.length === 32) return key
     const paddedKey = Buffer.alloc(32)
@@ -38,9 +40,9 @@ function decrypt(encryptedText: string) {
     if (!encryptedText || typeof encryptedText !== 'string') return ''
     const parts = encryptedText.split(':')
     if (parts.length !== 3) return ''
-    
+
+    const key = getEncryptionKey()
     try {
-        const key = getEncryptionKey()
         const iv = Buffer.from(parts[0], 'hex')
         const authTag = Buffer.from(parts[1], 'hex')
         const encryptedData = parts[2]
@@ -53,6 +55,44 @@ function decrypt(encryptedText: string) {
     } catch {
         return ''
     }
+}
+
+function calculateOrderWeightKg(items: any[]): number {
+    let totalWeightGrams = 0
+    for (const item of items || []) {
+        let itemWeightGrams = 0
+        if (item.weight_label) {
+            const label = String(item.weight_label).toLowerCase()
+            if (label.includes('kg')) {
+                itemWeightGrams = parseFloat(label.replace('kg', '')) * 1000
+            } else if (label.includes('g')) {
+                itemWeightGrams = parseFloat(label.replace('g', ''))
+            }
+        }
+        if (Number.isNaN(itemWeightGrams) || itemWeightGrams <= 0) {
+            itemWeightGrams = 500
+        }
+        totalWeightGrams += itemWeightGrams * Number(item.quantity || 1)
+    }
+    return Math.max(0.1, totalWeightGrams / 1000)
+}
+
+async function selectPackageDimensions(supabaseAdmin: any, totalWeightKg: number) {
+    const { data: presets } = await supabaseAdmin
+        .from('package_dimension_presets')
+        .select('*')
+        .order('sort_order', { ascending: true })
+
+    if (!presets || presets.length === 0) {
+        return { length_cm: 15, breadth_cm: 10, height_cm: 8 }
+    }
+
+    for (const preset of presets) {
+        if (totalWeightKg >= Number(preset.min_weight_kg) && totalWeightKg <= Number(preset.max_weight_kg)) {
+            return preset
+        }
+    }
+    return presets[presets.length - 1]
 }
 
 // ── Velocity Helpers ─────────────────────────────────────────────────────────
@@ -133,6 +173,7 @@ async function fetchVelocity(endpoint: string, options: any, supabaseAdmin: any)
 // ── Main Handler ─────────────────────────────────────────────────────────────
 
 serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req)
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
   }
@@ -302,12 +343,308 @@ serve(async (req) => {
         return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
     }
 
-    if (action === 'create_shipment' || action === 'create_reverse_shipment') {
-        // Because building the full Velocity JSON payload is complex (requires order details, items, warehouses, dimensions),
-        // we delegate the heavy lifting to the Edge function but it requires mapping logic.
-        // For the sake of this migration, we'll implement a basic structure that the user can expand upon.
-        
-        throw new Error('Create shipment logic requires the full velocity payload mapping which is currently migrating to edge.')
+    if (action === 'create_shipment') {
+        const orderId = payload.order_id
+        if (!orderId) throw new Error('order_id is required')
+
+        const { data: order, error: orderErr } = await supabaseAdmin
+            .from('orders')
+            .select('*, order_items(*)')
+            .eq('id', orderId)
+            .single()
+
+        if (orderErr || !order) throw new Error('Order not found.')
+
+        const pStatus = String(order.payment_status || '').toLowerCase()
+        const pMethod = String(order.payment_method || '').toLowerCase()
+        if (pStatus !== 'paid' && pMethod !== 'cod' && pMethod !== 'cash on delivery') {
+            throw new Error('Order must be Paid or COD to create a shipment.')
+        }
+
+        const providerId = await getOrCreateVelocityProvider(supabaseAdmin)
+
+        let { data: existingShipment, error: idempErr } = await supabaseAdmin
+            .from('shipments')
+            .select('*')
+            .eq('order_id', orderId)
+            .eq('provider_id', providerId)
+            .eq('direction', 'forward')
+            .eq('is_canceled', false)
+            .maybeSingle()
+
+        if (idempErr) {
+            const fallbackRes = await supabaseAdmin
+                .from('shipments')
+                .select('*')
+                .eq('order_id', orderId)
+                .eq('provider_id', providerId)
+                .eq('direction', 'forward')
+                .neq('internal_status', 'cancelled')
+                .maybeSingle()
+            existingShipment = fallbackRes.data
+        }
+
+        if (existingShipment && existingShipment.internal_status !== 'cancelled') {
+            return new Response(JSON.stringify({ success: true, data: existingShipment }), {
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+            })
+        }
+
+        let warehouse: any = null
+        if (payload.warehouse_id) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').eq('id', payload.warehouse_id).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').eq('is_default', true).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').limit(1).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) {
+            throw new Error('No warehouse configured. Please configure a warehouse in Shipping Settings.')
+        }
+
+        const items = Array.isArray(order.order_items) ? order.order_items : []
+        const calcWeightKg = calculateOrderWeightKg(items)
+        const preset = await selectPackageDimensions(supabaseAdmin, calcWeightKg)
+
+        const length = Number(payload.length_cm || preset.length_cm || 15)
+        const breadth = Number(payload.breadth_cm || preset.breadth_cm || 10)
+        const height = Number(payload.height_cm || preset.height_cm || 8)
+        const weight = Number(payload.weight_kg || calcWeightKg)
+
+        const shippingAddress = order.shipping_address || order.shipping_details || {}
+        const billingAddress = order.billing_address || order.billing_details || shippingAddress
+        const isCod = pMethod === 'cod' || pMethod === 'cash on delivery'
+        const paymentMethod = isCod ? 'COD' : 'Prepaid'
+
+        const velocityPayload = {
+            order_id: order.id,
+            order_date: new Date(order.created_at).toISOString().split('T')[0],
+            billing_customer_name: order.customer_name || shippingAddress.name || 'Customer',
+            billing_address: billingAddress.address || billingAddress.address_line1 || billingAddress.house_number || '',
+            billing_city: billingAddress.city || '',
+            billing_pincode: billingAddress.pin_code || billingAddress.zip || '',
+            billing_state: billingAddress.state || '',
+            billing_country: billingAddress.country || 'India',
+            billing_phone: order.customer_phone || shippingAddress.phone || '9999999999',
+            shipping_is_billing: true,
+            print_label: true,
+            order_items: items.map((item: any) => ({
+                name: item.product_name,
+                sku: item.sku || `SKU-${item.product_id}`,
+                units: item.quantity,
+                selling_price: item.unit_price,
+                discount: 0,
+                tax: 0,
+                hsn: ''
+            })),
+            payment_method: paymentMethod,
+            sub_total: order.total,
+            cod_collectible: isCod ? order.total : 0,
+            length,
+            breadth,
+            height,
+            weight,
+            pickup_location: warehouse.pickup_location,
+            warehouse_id: warehouse.velocity_warehouse_id,
+            request_pickup: payload.creation_type === 'order_only' ? false : true
+        }
+
+        const velocityRes = await fetchVelocity('/custom/api/v1/forward-order-orchestration', {
+            method: 'POST',
+            body: JSON.stringify(velocityPayload)
+        }, supabaseAdmin)
+
+        const vPayload = velocityRes?.payload || velocityRes || {}
+
+        const shipmentData = {
+            order_id: orderId,
+            provider_id: providerId,
+            direction: 'forward',
+            warehouse_id: warehouse.id,
+            velocity_order_id: vPayload.order_id,
+            velocity_shipment_id: vPayload.shipment_id,
+            awb_code: vPayload.awb_code,
+            courier_company_id: vPayload.courier_company_id?.toString(),
+            courier_name: vPayload.courier_name,
+            payment_method: paymentMethod,
+            cod_collectible: velocityPayload.cod_collectible,
+            sub_total: order.total,
+            length_cm: length,
+            breadth_cm: breadth,
+            height_cm: height,
+            weight_kg: weight,
+            label_url: vPayload.label_url,
+            manifest_url: vPayload.manifest_url,
+            velocity_status: 'Order Created',
+            internal_status: 'shipment_created',
+            customer_visible_status: 'Preparing shipment',
+            charges_json: vPayload.charges || {},
+            last_synced_at: new Date().toISOString(),
+            created_by_admin_id: user.id
+        }
+
+        const { data: newShipment, error: insertErr } = await supabaseAdmin
+            .from('shipments')
+            .insert([shipmentData])
+            .select()
+            .single()
+
+        if (insertErr) {
+            throw new Error(`Shipment created in Velocity but failed to save in database. AWB: ${vPayload.awb_code || ''}`)
+        }
+
+        await supabaseAdmin.from('shipment_events').insert([{
+            shipment_id: newShipment.id,
+            velocity_status: 'Order Created',
+            internal_status: 'shipment_created',
+            message: 'Shipment created successfully.'
+        }])
+
+        const existingHistory = Array.isArray(order.tracking_history) ? order.tracking_history : []
+        await supabaseAdmin.from('orders').update({
+            status: 'Processing',
+            tracking_number: vPayload.awb_code || order.tracking_number || null,
+            tracking_history: [
+                ...existingHistory,
+                {
+                    status: 'Processing',
+                    timestamp: new Date().toISOString(),
+                    note: `Shipment created via Velocity. AWB: ${vPayload.awb_code || 'pending'}`
+                }
+            ],
+            updated_at: new Date().toISOString()
+        }).eq('id', orderId)
+
+        return new Response(JSON.stringify({ success: true, data: newShipment }), {
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        })
+    }
+
+    if (action === 'create_reverse_shipment') {
+        const orderId = payload.order_id
+        if (!orderId) throw new Error('order_id is required')
+
+        const { data: order, error: orderErr } = await supabaseAdmin
+            .from('orders')
+            .select('*, order_items(*)')
+            .eq('id', orderId)
+            .single()
+
+        if (orderErr || !order) throw new Error('Order not found.')
+
+        const providerId = await getOrCreateVelocityProvider(supabaseAdmin)
+
+        let warehouse: any = null
+        if (payload.warehouse_id) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').eq('id', payload.warehouse_id).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').eq('is_default', true).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) {
+            const { data } = await supabaseAdmin.from('warehouses').select('*').limit(1).maybeSingle()
+            warehouse = data
+        }
+        if (!warehouse) throw new Error('No warehouse configured for return delivery.')
+
+        const shipping = order.shipping_address || order.shipping_details || {}
+        const items = Array.isArray(order.order_items) ? order.order_items : []
+
+        const velocityReversePayload = {
+            order_id: `RET-${orderId}`,
+            order_date: new Date(order.created_at).toISOString().split('T')[0],
+            carrier_id: payload.carrier_id || '',
+            pickup_customer_name: shipping.name || order.customer_name || 'Customer',
+            pickup_address: shipping.address || shipping.address_line1 || [shipping.house_number, shipping.street].filter(Boolean).join(', '),
+            pickup_city: shipping.city || '',
+            pickup_state: shipping.state || '',
+            pickup_country: shipping.country || 'India',
+            pickup_pincode: shipping.pin_code || shipping.zip || '',
+            pickup_phone: shipping.phone || order.customer_phone || '',
+            pickup_email: shipping.email || order.customer_email || '',
+            shipping_customer_name: warehouse.name || 'Swadyum Warehouse',
+            shipping_address: warehouse.address || '',
+            shipping_city: warehouse.city || '',
+            shipping_state: warehouse.state || '',
+            shipping_country: warehouse.country || 'India',
+            shipping_pincode: warehouse.pincode || '',
+            shipping_phone: warehouse.phone || '',
+            shipping_email: warehouse.email || '',
+            warehouse_id: warehouse.velocity_warehouse_id || '',
+            order_items: items.map((item: any) => ({
+                name: item.product_name,
+                sku: item.sku || `SKU-${item.product_id}`,
+                units: item.quantity,
+                selling_price: item.unit_price,
+                discount: 0
+            })),
+            payment_method: 'PREPAID',
+            sub_total: order.total,
+            length: Number(payload.length || payload.length_cm || 15),
+            breadth: Number(payload.breadth || payload.breadth_cm || 10),
+            height: Number(payload.height || payload.height_cm || 8),
+            weight: Number(payload.weight || payload.weight_kg || 0.5),
+            request_pickup: true
+        }
+
+        const res = await fetchVelocity('/custom/api/v1/reverse-order-orchestration', {
+            method: 'POST',
+            body: JSON.stringify(velocityReversePayload)
+        }, supabaseAdmin)
+
+        const vPayload = res?.payload || res || {}
+
+        const shipmentData = {
+            order_id: orderId,
+            provider_id: providerId,
+            direction: 'reverse',
+            warehouse_id: warehouse.id,
+            velocity_order_id: vPayload.order_id,
+            velocity_shipment_id: vPayload.shipment_id,
+            awb_code: vPayload.awb_code,
+            courier_company_id: vPayload.courier_company_id?.toString(),
+            courier_name: vPayload.courier_name,
+            payment_method: 'PREPAID',
+            sub_total: order.total,
+            length_cm: velocityReversePayload.length,
+            breadth_cm: velocityReversePayload.breadth,
+            height_cm: velocityReversePayload.height,
+            weight_kg: velocityReversePayload.weight,
+            velocity_status: 'Return Order Created',
+            internal_status: 'return_created',
+            customer_visible_status: 'Return initiated',
+            charges_json: vPayload.charges || {},
+            last_synced_at: new Date().toISOString(),
+            created_by_admin_id: user.id
+        }
+
+        const { data: newShipment, error: insertErr } = await supabaseAdmin
+            .from('shipments')
+            .insert([shipmentData])
+            .select()
+            .single()
+
+        if (insertErr) {
+            throw new Error('Reverse shipment created in Velocity but failed to save locally.')
+        }
+
+        await supabaseAdmin.from('shipment_events').insert([{
+            shipment_id: newShipment.id,
+            velocity_status: 'Return Order Created',
+            internal_status: 'return_created',
+            message: 'Reverse pickup shipment created.'
+        }])
+
+        return new Response(JSON.stringify({ success: true, data: newShipment }), {
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        })
     }
 
     throw new Error(`Unknown action: ${action}`)
@@ -315,7 +652,7 @@ serve(async (req) => {
   } catch (err: any) {
     return new Response(JSON.stringify({ error: err.message }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 400,
+      status: err?.status || 400,
     })
   }
 })

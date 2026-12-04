@@ -6,6 +6,7 @@
 //  - Signed session token (HMAC-SHA256 + expiry) instead of a forgeable string
 //  - update_profile requires a valid user JWT and enforces id === jwt.sub
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.8";
+import { getCorsHeaders } from "../_shared/cors.ts";
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 const OTP_TTL_MINUTES = 10;
@@ -13,23 +14,6 @@ const OTP_COOLDOWN_SECONDS = 60;
 const MAX_ATTEMPTS = 5;
 const LOCKOUT_MINUTES = 15;
 const SESSION_TTL_MINUTES = 60 * 24 * 7; // 7 days
-
-// ─── CORS ────────────────────────────────────────────────────────────────────
-// Restrict to known origins (V18). Falls back to localhost for dev.
-const ALLOWED_ORIGINS = [
-  "https://swadyum.store",
-  "https://www.swadyum.store",
-  "http://localhost:5173",
-  "http://localhost:4173",
-  "http://localhost:3000",
-];
-
-function corsHeaders(origin: string | null) {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  };
-}
 
 // ─── Crypto helpers ──────────────────────────────────────────────────────────
 async function sha256Hex(input: string): Promise<string> {
@@ -107,11 +91,33 @@ async function issueSessionToken(profileId: string): Promise<string> {
   return `${signingInput}.${signature}`;
 }
 
+async function verifySessionToken(token: string): Promise<{ sub: string } | null> {
+  const secret = Deno.env.get("SUPABASE_JWT_SECRET") || Deno.env.get("SESSION_SECRET") || "";
+  if (!secret || !token) return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, providedSig] = parts;
+  const expectedSig = await hmacSha256Hex(secret, `${headerB64}.${payloadB64}`);
+  if (!timingSafeEqualStr(expectedSig, providedSig)) return null;
+
+  try {
+    const padded = payloadB64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((payloadB64.length + 3) % 4);
+    const payload = JSON.parse(atob(padded));
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload?.sub || payload?.iss !== "swadyum-whatsapp-auth") return null;
+    if (typeof payload.exp === "number" && payload.exp < now) return null;
+    return { sub: String(payload.sub) };
+  } catch {
+    return null;
+  }
+}
+
 // ─── Main ────────────────────────────────────────────────────────────────────
 export default {
   async fetch(req: Request) {
-    const origin = req.headers.get("Origin");
-    const cors = corsHeaders(origin);
+    const cors = getCorsHeaders(req);
 
     if (req.method === "OPTIONS") {
       return new Response("ok", { headers: cors });
@@ -437,30 +443,36 @@ export default {
           { status: 200, headers: { ...cors, "Content-Type": "application/json" } }
         );
 
-        // ─── action: update_profile (V2 — now requires auth) ─────────────────
+        // ─── action: update_profile (V2 — requires auth + strict whitelist) ─
       } else if (action === "update_profile") {
-        // Require a valid Supabase user JWT. The anon key alone is NOT enough.
+        // Require either a valid Supabase user JWT OR a verified short-lived WhatsApp session token.
         const authHeader = req.headers.get("Authorization") || "";
-        const token = authHeader.replace("Bearer ", "");
-        if (!token) {
+        const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+        const anonKey = Deno.env.get("SUPABASE_ANON_KEY") || "";
+        if (!token || (anonKey && token === anonKey)) {
           return new Response(JSON.stringify({ error: "Unauthorized" }), {
             status: 401,
             headers: { ...cors, "Content-Type": "application/json" },
           });
         }
 
-        // Verify the JWT against Supabase auth using the anon key + the token.
-        const userClient = createClient(
-          supabaseUrl,
-          Deno.env.get("SUPABASE_ANON_KEY") || "",
-          { global: { headers: { Authorization: `Bearer ${token}` } } }
-        );
+        let verifiedUserId: string | null = null;
+
         const {
           data: { user },
           error: userError,
-        } = await userClient.auth.getUser();
+        } = await supabase.auth.getUser(token);
 
-        if (userError || !user) {
+        if (!userError && user?.id) {
+          verifiedUserId = user.id;
+        } else {
+          const sessionPayload = await verifySessionToken(token);
+          if (sessionPayload?.sub) {
+            verifiedUserId = sessionPayload.sub;
+          }
+        }
+
+        if (!verifiedUserId) {
           return new Response(JSON.stringify({ error: "Unauthorized" }), {
             status: 401,
             headers: { ...cors, "Content-Type": "application/json" },
@@ -468,16 +480,30 @@ export default {
         }
 
         // Enforce that the caller can only update their own profile (V2).
-        if (!id || id !== user.id) {
+        if (id && id !== verifiedUserId) {
           return new Response(
             JSON.stringify({ error: "You can only update your own profile." }),
             { status: 403, headers: { ...cors, "Content-Type": "application/json" } }
           );
         }
 
+        // Strict field whitelist — NEVER allow arbitrary phone/role upsert via service role.
+        const allowedUpdates: Record<string, unknown> = {};
+        if (body.name !== undefined) allowedUpdates.name = body.name;
+        if (body.email !== undefined) allowedUpdates.email = body.email;
+        if (body.default_address !== undefined) allowedUpdates.default_address = body.default_address;
+
+        if (Object.keys(allowedUpdates).length === 0) {
+          return new Response(JSON.stringify({ error: "No valid profile fields provided." }), {
+            status: 400,
+            headers: { ...cors, "Content-Type": "application/json" },
+          });
+        }
+
         const { data, error } = await supabase
           .from("profiles")
-          .upsert({ id, name, email, phone })
+          .update(allowedUpdates)
+          .eq("id", verifiedUserId)
           .select()
           .single();
 

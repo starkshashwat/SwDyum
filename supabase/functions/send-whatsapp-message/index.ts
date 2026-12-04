@@ -1,24 +1,19 @@
 // Setup type definitions for built-in Supabase Runtime APIs
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.8";
+import { getCorsHeaders } from "../_shared/cors.ts";
 
-// ─── CORS ────────────────────────────────────────────────────────────────────
-// Phase 5 security hardening: replaced wide-open "*" origin with an explicit
-// allow-list (mirrors the pattern used in whatsapp-auth/index.ts).
-const ALLOWED_ORIGINS = [
-  "https://swadyum.store",
-  "https://www.swadyum.store",
-  "http://localhost:5173",
-  "http://localhost:4173",
-  "http://localhost:3000",
-];
+const SUPPORTED_TYPES = new Set([
+  "text",
+  "image",
+  "video",
+  "audio",
+  "document",
+  "interactive",
+  "template",
+]);
 
-function corsHeaders(origin: string | null) {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  };
-}
+const MEDIA_TYPES = new Set(["image", "video", "audio", "document"]);
 
 // ─── Authentication ──────────────────────────────────────────────────────────
 // This function sends messages AS the business. config.toml disables the
@@ -58,7 +53,7 @@ async function isAuthorizedCaller(req: Request): Promise<boolean> {
 
 export default {
   async fetch(req: Request) {
-    const cors = corsHeaders(req.headers.get("Origin"));
+    const cors = getCorsHeaders(req);
 
     // Handle CORS preflight
     if (req.method === "OPTIONS") {
@@ -66,10 +61,34 @@ export default {
     }
 
     try {
-      const { phone, message, type = "text", template, mediaUrl } = await req.json();
+      const body = await req.json();
+      const {
+        phone,
+        message,
+        type,
+        messageType,
+        template,
+        mediaUrl,
+        mediaPath,
+        mediaMime,
+        mediaFilename,
+        caption,
+        interactive,
+        interactivePayload,
+        interactive_payload,
+      } = body;
+
+      const resolvedType = String(messageType || type || "text").toLowerCase();
 
       if (!phone) {
         return new Response(JSON.stringify({ error: "Phone number is required" }), {
+          status: 400,
+          headers: { ...cors, "Content-Type": "application/json" },
+        });
+      }
+
+      if (!SUPPORTED_TYPES.has(resolvedType)) {
+        return new Response(JSON.stringify({ error: `Unsupported messageType: ${resolvedType}` }), {
           status: 400,
           headers: { ...cors, "Content-Type": "application/json" },
         });
@@ -85,34 +104,53 @@ export default {
       // Initialize Supabase Client
       const supabaseUrl = Deno.env.get("SUPABASE_URL") || "";
       const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-      const supabase = createClient(supabaseUrl, supabaseServiceKey);
+      const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey);
 
       const accessToken = Deno.env.get("WHATSAPP_ACCESS_TOKEN");
       const phoneNumberId = Deno.env.get("WHATSAPP_PHONE_NUMBER_ID");
 
       const cleanPhone = String(phone).replace(/\D/g, '');
+      const resolvedCaption = caption ?? (MEDIA_TYPES.has(resolvedType) ? message : undefined);
+      const resolvedInteractive = interactive ?? interactivePayload ?? interactive_payload ?? null;
 
-      let apiResponse = null;
+      let resolvedMediaUrl = mediaUrl || null;
+      if (MEDIA_TYPES.has(resolvedType) && mediaPath) {
+        const { data: signedData, error: signErr } = await supabaseAdmin.storage
+          .from("whatsapp_media")
+          .createSignedUrl(mediaPath, 3600);
+        if (signErr || !signedData?.signedUrl) {
+          throw new Error(`Failed to sign mediaPath: ${signErr?.message || "unknown error"}`);
+        }
+        resolvedMediaUrl = signedData.signedUrl;
+      }
+
+      let apiResponse: any = null;
       let mockSent = false;
-      let payload: any = {
+      const payload: any = {
         messaging_product: "whatsapp",
         recipient_type: "individual",
         to: cleanPhone,
-        type: type,
+        type: resolvedType,
       };
 
-      if (type === "text") {
+      if (resolvedType === "text") {
         if (!message) throw new Error("Message text is required");
         payload.text = { body: message };
-      } else if (type === "template") {
+      } else if (resolvedType === "template") {
         if (!template) throw new Error("Template object is required");
         payload.template = template;
-      } else if (type === "image" || type === "document") {
-        if (!mediaUrl) throw new Error("Media URL is required for media types");
-        payload[type] = { link: mediaUrl };
-        if (message) payload[type].caption = message; // optional caption
-      } else {
-        throw new Error("Unsupported message type");
+      } else if (resolvedType === "interactive") {
+        if (!resolvedInteractive) throw new Error("Interactive payload is required");
+        payload.interactive = resolvedInteractive;
+      } else if (MEDIA_TYPES.has(resolvedType)) {
+        if (!resolvedMediaUrl) throw new Error("mediaPath or mediaUrl is required for media types");
+        payload[resolvedType] = { link: resolvedMediaUrl };
+        if (resolvedCaption && resolvedType !== "audio") {
+          payload[resolvedType].caption = resolvedCaption;
+        }
+        if (resolvedType === "document" && mediaFilename) {
+          payload.document.filename = mediaFilename;
+        }
       }
 
       // If credentials are set, call the actual Meta API
@@ -144,20 +182,29 @@ export default {
         mockSent = true;
       }
 
-      // Write the outbound message to the database
-      let dbMessageBody = message || "";
-      if (type === "template") dbMessageBody = `[TEMPLATE: ${template.name}]`;
-      if (type === "image") dbMessageBody = `[IMAGE] ${message || ''}`;
+      const metaMessageId = apiResponse?.messages?.[0]?.id || null;
 
-      const { data, error } = await supabase
+      // Write the outbound message to the database
+      let dbMessageBody = message || resolvedCaption || "";
+      if (resolvedType === "template") dbMessageBody = `[TEMPLATE: ${template.name}]`;
+      else if (resolvedType === "interactive") dbMessageBody = resolvedInteractive?.body?.text || "[INTERACTIVE]";
+      else if (MEDIA_TYPES.has(resolvedType)) dbMessageBody = `[${resolvedType.toUpperCase()}] ${resolvedCaption || mediaFilename || ""}`.trim();
+
+      const { data, error } = await supabaseAdmin
         .from("whatsapp_messages")
         .insert({
           sender_phone: cleanPhone,
           sender_name: "Admin",
           message_body: dbMessageBody,
-          message_type: type,
+          message_type: resolvedType,
           direction: "outbound",
           status: "sent",
+          media_path: mediaPath || null,
+          media_mime: mediaMime || null,
+          media_filename: mediaFilename || null,
+          caption: resolvedCaption || null,
+          meta_message_id: metaMessageId,
+          interactive_payload: resolvedInteractive || null,
           raw_payload: apiResponse || { mock: true, sent: true, payload }
         })
         .select()
@@ -176,7 +223,7 @@ export default {
         headers: { ...cors, "Content-Type": "application/json" },
       });
 
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error in send-whatsapp-message:", err);
       return new Response(JSON.stringify({ status: "error", error: err.message }), {
         status: 200,

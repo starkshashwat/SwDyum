@@ -1,24 +1,10 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.8";
-
-const ALLOWED_ORIGINS = [
-  "https://swadyum.store",
-  "https://www.swadyum.store",
-  "http://localhost:5173",
-  "http://localhost:4173",
-  "http://localhost:3000",
-];
-
-function corsHeaders(origin: string | null) {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  };
-}
+import { getCorsHeaders } from "../_shared/cors.ts";
 
 export default {
   async fetch(req: Request) {
-    const cors = corsHeaders(req.headers.get("Origin"));
+    const cors = getCorsHeaders(req);
 
     if (req.method === "OPTIONS") {
       return new Response("ok", { headers: cors });
@@ -54,7 +40,7 @@ export default {
         .maybeSingle();
         
       const roleStr = String(profile?.role || '').toLowerCase();
-      const isAdminUser = roleStr.includes('admin') || roleStr.includes('manager');
+      const isAdminUser = roleStr.includes('admin') || roleStr.includes('editor') || roleStr.includes('manager');
       
       if (!profile || !isAdminUser) {
         return new Response(JSON.stringify({ error: "Forbidden" }), {

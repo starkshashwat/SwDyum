@@ -11,7 +11,9 @@
 import { supabaseAdmin } from '../config/supabaseClient.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { resilientQuery } from '../utils/resilientQuery.js';
-import { AutomationService } from '../services/automation.service.js';
+import { generateOrUpdateInvoiceForOrder } from '../services/invoice.service.js';
+import { CommunicationService } from '../services/communication.service.js';
+import { logger } from '../utils/logger.js';
 
 /**
  * GET /orders
@@ -88,6 +90,158 @@ export const getOrderStats = asyncHandler(async (req, res) => {
 });
 
 /**
+ * GET /orders/pipeline-counts
+ * Returns counts grouped by admin pipeline buckets.
+ */
+export const getPipelineCounts = asyncHandler(async (req, res) => {
+    const { data, error } = await supabaseAdmin
+        .from('orders')
+        .select('status');
+    if (error) throw error;
+
+    const counts = {
+        all: 0,
+        needs_action: 0,
+        unpaid: 0,
+        processing: 0,
+        shipped: 0,
+        delivered: 0,
+        closed: 0,
+    };
+
+    for (const row of data || []) {
+        counts.all += 1;
+        switch (row.status || 'Pending') {
+            case 'Paid':
+                counts.needs_action += 1;
+                break;
+            case 'Pending':
+                counts.unpaid += 1;
+                break;
+            case 'Processing':
+                counts.processing += 1;
+                break;
+            case 'Shipped':
+                counts.shipped += 1;
+                break;
+            case 'Delivered':
+                counts.delivered += 1;
+                break;
+            case 'Cancelled':
+            case 'Failed':
+            case 'Refunded':
+                counts.closed += 1;
+                break;
+            default:
+                break;
+        }
+    }
+
+    res.json({ data: counts });
+});
+
+/**
+ * POST /orders/:id/generate-invoice
+ * Generates or updates the GST invoice for an order.
+ */
+export const generateOrderInvoice = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const invoice = await generateOrUpdateInvoiceForOrder(id);
+    res.json({ data: invoice });
+});
+
+const STATUS_TO_AUTOMATION_EVENT = {
+    Paid: 'order_confirmed',
+    Processing: 'order_processing',
+    Shipped: 'order_shipped',
+    Delivered: 'order_delivered',
+    Cancelled: 'order_cancelled',
+    Refunded: 'refund_completed',
+};
+
+const STATUS_TO_MANDATORY_ALERT = {
+    Paid: 'order_confirmed',
+    Shipped: 'order_shipped',
+    Delivered: 'order_delivered',
+    Cancelled: 'order_cancelled',
+};
+
+const INVOICE_TRANSITION_STATUSES = new Set(['Paid', 'Processing', 'Shipped', 'Delivered']);
+
+async function insertAutomationEventSafely(eventName, orderData) {
+    const eventId = `${orderData.id}_${eventName}`;
+    const baseRow = {
+        event_id: eventId,
+        event_name: eventName,
+        customer_id: orderData.customer_id || null,
+        payload: orderData,
+        processed: false,
+    };
+
+    let { error } = await supabaseAdmin
+        .from('automation_events')
+        .insert({ ...baseRow, order_id: orderData.id });
+
+    // Fallback when automation_events schema does not have order_id column
+    if (error && (error.code === 'PGRST204' || String(error.message || '').includes('order_id'))) {
+        ({ error } = await supabaseAdmin.from('automation_events').insert(baseRow));
+    }
+
+    if (error && error.code !== '23505') {
+        logger.warn('Failed to insert automation_events row', { eventId, error: error.message });
+    }
+}
+
+async function handleOrderStatusTransition(previousStatus, updatedOrder) {
+    const newStatus = updatedOrder?.status;
+    if (!newStatus || previousStatus === newStatus) return;
+
+    if (INVOICE_TRANSITION_STATUSES.has(newStatus)) {
+        try {
+            await generateOrUpdateInvoiceForOrder(updatedOrder.id);
+        } catch (invErr) {
+            logger.warn('Non-fatal invoice generation failure on status transition', {
+                orderId: updatedOrder.id,
+                newStatus,
+                error: invErr.message,
+            });
+        }
+    }
+
+    const automationEvent = STATUS_TO_AUTOMATION_EVENT[newStatus];
+    if (automationEvent) {
+        try {
+            await insertAutomationEventSafely(automationEvent, updatedOrder);
+        } catch (autoErr) {
+            logger.warn('Non-fatal automation_events insert failure', {
+                orderId: updatedOrder.id,
+                automationEvent,
+                error: autoErr.message,
+            });
+        }
+    }
+
+    const alertEvent = STATUS_TO_MANDATORY_ALERT[newStatus];
+    if (alertEvent && typeof CommunicationService?.dispatchMandatoryAlert === 'function') {
+        try {
+            await CommunicationService.dispatchMandatoryAlert(alertEvent, updatedOrder);
+        } catch (alertErr) {
+            logger.warn('Non-fatal CommunicationService alert failure', {
+                orderId: updatedOrder.id,
+                alertEvent,
+                error: alertErr.message,
+            });
+        }
+    }
+
+    if (newStatus === 'Shipped' || newStatus === 'Delivered') {
+        triggerNotification(supabaseAdmin, automationEvent, updatedOrder).catch((err) => {
+            logger.warn(`Failed to trigger legacy ${automationEvent} notification`, { error: err.message });
+        });
+    }
+}
+
+/**
  * PATCH /orders/:id
  * Updates ONLY status, payment_status, tracking_number, tracking_history
  * (enforced by updateOrderSchema — no other order fields, e.g. total or
@@ -133,35 +287,74 @@ export const updateOrder = asyncHandler(async (req, res) => {
         if (error.code === 'PGRST116') return res.status(404).json({ error: 'Order not found.' });
         throw error;
     }
-    // Trigger Automation Engine if status changed
+    // Trigger post-transition side effects if status changed
     if (originalOrder && req.body.status && originalOrder.status !== req.body.status) {
-        const newStatus = req.body.status;
-        let eventType = null;
-        
-        if (newStatus === 'Shipped') eventType = 'order_shipped';
-        else if (newStatus === 'Out for Delivery' || newStatus === 'Out For Delivery') eventType = 'out_for_delivery';
-        else if (newStatus === 'Delivered') eventType = 'order_delivered';
-        else if (newStatus === 'Cancelled') eventType = 'order_cancelled';
-        else if (newStatus === 'Refund Initiated') eventType = 'refund_initiated';
-        else if (newStatus === 'Refunded') eventType = 'refund_completed';
-        
-        if (eventType && data.customer_id) {
-            const eventId = `${data.id}_${eventType}`;
-            AutomationService.trackEvent(eventId, eventType, data.customer_id, data).catch(err => 
-                console.error(`Failed to trigger ${eventType} automation:`, err)
-            );
-        }
-
-        // Keep legacy trigger if necessary, or remove it in favor of automation engine
-        // Keeping it for backwards compatibility if they configured old `notification_settings`
-        if (eventType === 'order_shipped' || eventType === 'order_delivered') {
-            triggerNotification(supabaseAdmin, eventType, data).catch(err => 
-                console.error(`Failed to trigger legacy ${eventType} notification:`, err)
-            );
-        }
+        await handleOrderStatusTransition(originalOrder.status, data);
     }
 
     res.json({ data });
+});
+
+/**
+ * PATCH /orders/:id/status
+ * Dedicated status transition endpoint: appends tracking_history, generates
+ * invoice on Paid/Processing/Shipped/Delivered, records automation_events,
+ * and dispatches mandatory CommunicationService alerts.
+ */
+export const updateOrderStatus = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { status, note, tracking_number, courier_name } = req.body;
+
+    const { data: originalOrder, error: fetchError } = await resilientQuery(supabaseAdmin, {
+        table: 'orders',
+        select: 'status, tracking_history, tracking_number',
+        single: true,
+        filters: (q) => q.eq('id', id),
+    });
+
+    if (fetchError) {
+        if (fetchError.code === 'PGRST116') return res.status(404).json({ error: 'Order not found.' });
+        throw fetchError;
+    }
+
+    const existingHistory = Array.isArray(originalOrder?.tracking_history) ? originalOrder.tracking_history : [];
+    const entry = {
+        status,
+        note: note || `Status updated to ${status}`,
+        timestamp: new Date().toISOString(),
+    };
+
+    const baseUpdate = {
+        status,
+        tracking_history: [...existingHistory, entry],
+        updated_at: new Date().toISOString(),
+    };
+    if (tracking_number !== undefined) baseUpdate.tracking_number = tracking_number;
+
+    let updateRes = await supabaseAdmin
+        .from('orders')
+        .update(courier_name !== undefined ? { ...baseUpdate, courier_name } : baseUpdate)
+        .eq('id', id)
+        .select('*, order_items(*)')
+        .single();
+
+    if (updateRes.error && courier_name !== undefined && (updateRes.error.code === 'PGRST204' || String(updateRes.error.message || '').includes('courier_name'))) {
+        updateRes = await supabaseAdmin
+            .from('orders')
+            .update(baseUpdate)
+            .eq('id', id)
+            .select('*, order_items(*)')
+            .single();
+    }
+
+    if (updateRes.error) {
+        if (updateRes.error.code === 'PGRST116') return res.status(404).json({ error: 'Order not found.' });
+        throw updateRes.error;
+    }
+
+    await handleOrderStatusTransition(originalOrder?.status, updateRes.data);
+
+    res.json({ data: updateRes.data });
 });
 
 async function triggerNotification(supabaseAdmin, eventType, orderData) {

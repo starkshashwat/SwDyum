@@ -4,6 +4,7 @@ import {
     getAutomation, 
     createAutomation, 
     updateAutomation, 
+    deleteAutomation,
     duplicateAutomation, 
     trackEvent,
     syncCart,
@@ -35,6 +36,8 @@ router.get('/', listAutomations);
 router.post('/', createAutomation);
 router.get('/:id', getAutomation);
 router.put('/:id', updateAutomation);
+router.patch('/:id', updateAutomation);
+router.delete('/:id', deleteAutomation);
 router.post('/:id/duplicate', duplicateAutomation);
 router.post('/events', trackEvent);
 router.post('/cart/sync', syncCart);

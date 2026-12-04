@@ -26,6 +26,27 @@ export const createReverseShipment = asyncHandler(async (req, res) => {
     res.json({ data: shipment });
 });
 
+export const oneClickShip = asyncHandler(async (req, res) => {
+    const { orderId } = req.params;
+    const adminId = req.user.id;
+    const overrides = req.body || {};
+
+    const result = await shippingService.oneClickShipOrder(orderId, adminId, overrides);
+    res.json({ data: result });
+});
+
+export const bulkShip = asyncHandler(async (req, res) => {
+    const adminId = req.user.id;
+    const orderIds = req.body?.orderIds || req.body?.order_ids;
+
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+        return res.status(400).json({ error: 'orderIds array is required.' });
+    }
+
+    const result = await shippingService.bulkShipOrders(orderIds, adminId);
+    res.json({ data: result });
+});
+
 // ══════════════════════════════════════════════════════════════════════════════
 // Admin Shipments
 // ══════════════════════════════════════════════════════════════════════════════

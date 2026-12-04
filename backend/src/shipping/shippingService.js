@@ -3,6 +3,8 @@ import { velocityClient } from './velocityClient.js';
 import { buildVelocityPayload } from './velocityMapper.js';
 import { mapVelocityStatus } from './velocityStatusMapper.js';
 import { logger } from '../utils/logger.js';
+import { CommunicationService } from '../services/communication.service.js';
+import { generateOrUpdateInvoiceForOrder } from '../services/invoice.service.js';
 
 export const shippingService = {
 
@@ -36,14 +38,29 @@ export const shippingService = {
             throw new Error('Velocity provider not found in database.');
         }
 
-        const { data: existingShipment } = await supabaseAdmin
+        let { data: existingShipment, error: idempErr } = await supabaseAdmin
             .from('shipments')
             .select('*')
             .eq('order_id', orderId)
             .eq('provider_id', velocityProvider.id)
-            .single();
+            .eq('direction', 'forward')
+            .eq('is_canceled', false)
+            .maybeSingle();
 
-        if (existingShipment) {
+        if (idempErr) {
+            // Fallback for schemas without is_canceled column
+            const fallbackRes = await supabaseAdmin
+                .from('shipments')
+                .select('*')
+                .eq('order_id', orderId)
+                .eq('provider_id', velocityProvider.id)
+                .eq('direction', 'forward')
+                .neq('internal_status', 'cancelled')
+                .maybeSingle();
+            existingShipment = fallbackRes.data;
+        }
+
+        if (existingShipment && existingShipment.internal_status !== 'cancelled') {
             return existingShipment;
         }
 
@@ -78,7 +95,7 @@ export const shippingService = {
         const shipmentData = {
             order_id: orderId,
             provider_id: velocityProvider.id,
-            direction: 'reverse', // forward | reverse — the unique key includes this
+            direction: 'forward', // forward | reverse — the unique key includes this
             warehouse_id: warehouse.id,
             velocity_order_id: vPayload.order_id,
             velocity_shipment_id: vPayload.shipment_id,
@@ -140,6 +157,142 @@ export const shippingService = {
             .eq('id', orderId);
 
         return newShipment;
+    },
+
+    /**
+     * One-click ship: creates forward shipment (default warehouse + preset),
+     * ensures GST invoice exists, marks order Processing, and dispatches alerts.
+     */
+    async oneClickShipOrder(orderId, adminId, overrides = {}) {
+        const shipment = await this.createShipment(orderId, adminId, overrides);
+
+        let invoice = null;
+        try {
+            invoice = await generateOrUpdateInvoiceForOrder(orderId);
+        } catch (invErr) {
+            logger.warn('Failed to generate invoice in oneClickShipOrder', { orderId, error: invErr.message });
+        }
+
+        let { data: order } = await supabaseAdmin
+            .from('orders')
+            .select('*, order_items(*)')
+            .eq('id', orderId)
+            .single();
+
+        if (order) {
+            const needsStatusUpdate = order.status !== 'Processing';
+            const needsTrackingUpdate = Boolean(shipment?.awb_code && order.tracking_number !== shipment.awb_code);
+            const needsCourierUpdate = Boolean(shipment?.courier_name && order.courier_name !== shipment.courier_name);
+
+            if (needsStatusUpdate || needsTrackingUpdate || needsCourierUpdate) {
+                const existingHistory = Array.isArray(order.tracking_history) ? order.tracking_history : [];
+                const nextHistory = needsStatusUpdate
+                    ? [
+                        ...existingHistory,
+                        {
+                            status: 'Processing',
+                            timestamp: new Date().toISOString(),
+                            note: shipment?.awb_code
+                                ? `One-click shipped via Velocity. AWB: ${shipment.awb_code}`
+                                : 'Shipment initiated via one-click ship.',
+                        },
+                    ]
+                    : existingHistory;
+
+                const baseUpdate = {
+                    status: 'Processing',
+                    tracking_number: shipment?.awb_code || order.tracking_number || null,
+                    tracking_history: nextHistory,
+                    updated_at: new Date().toISOString(),
+                };
+
+                let updateRes = await supabaseAdmin
+                    .from('orders')
+                    .update(
+                        shipment?.courier_name
+                            ? { ...baseUpdate, courier_name: shipment.courier_name }
+                            : baseUpdate
+                    )
+                    .eq('id', orderId)
+                    .select('*, order_items(*)')
+                    .single();
+
+                // Fallback if orders table does not have courier_name column
+                if (updateRes.error && shipment?.courier_name) {
+                    updateRes = await supabaseAdmin
+                        .from('orders')
+                        .update(baseUpdate)
+                        .eq('id', orderId)
+                        .select('*, order_items(*)')
+                        .single();
+                }
+
+                if (updateRes.data) order = updateRes.data;
+            }
+        }
+
+        try {
+            await supabaseAdmin.from('order_timeline').insert([{
+                order_id: orderId,
+                event: 'Shipment Created',
+                note: shipment?.awb_code
+                    ? `AWB: ${shipment.awb_code}${shipment.courier_name ? ` (${shipment.courier_name})` : ''}`
+                    : 'Forward shipment created',
+                created_by: adminId || 'admin',
+            }]);
+        } catch (timelineErr) {
+            logger.warn('Failed to append order_timeline in oneClickShipOrder', { error: timelineErr.message });
+        }
+
+        try {
+            if (typeof CommunicationService?.dispatchMandatoryAlert === 'function' && order) {
+                const alertPayload = {
+                    ...order,
+                    awb_code: shipment?.awb_code || order.tracking_number || '',
+                    courier_name: shipment?.courier_name || '',
+                    shipment,
+                    invoice,
+                };
+                CommunicationService.dispatchMandatoryAlert('order_packed', alertPayload).catch((err) => {
+                    logger.warn('Failed to dispatch order_packed alert', { orderId, error: err.message });
+                });
+                if (shipment?.awb_code) {
+                    CommunicationService.dispatchMandatoryAlert('order_shipped', alertPayload).catch((err) => {
+                        logger.warn('Failed to dispatch order_shipped alert', { orderId, error: err.message });
+                    });
+                }
+            }
+        } catch (alertErr) {
+            logger.warn('Failed to dispatch mandatory alerts in oneClickShipOrder', { orderId, error: alertErr.message });
+        }
+
+        return { shipment, invoice, order };
+    },
+
+    /**
+     * Bulk one-click ship sequentially across multiple orders.
+     */
+    async bulkShipOrders(orderIds = [], adminId) {
+        if (!Array.isArray(orderIds) || orderIds.length === 0) {
+            throw new Error('orderIds array is required.');
+        }
+
+        const succeeded = [];
+        const failed = [];
+
+        for (const orderId of orderIds) {
+            try {
+                const result = await this.oneClickShipOrder(orderId, adminId);
+                succeeded.push({ orderId, ...result });
+            } catch (err) {
+                failed.push({
+                    orderId,
+                    error: err?.message || 'Failed to ship order.',
+                });
+            }
+        }
+
+        return { succeeded, failed };
     },
 
     async processWebhook(rawPayload) {

@@ -74,9 +74,18 @@ export const getReview = asyncHandler(async (req, res) => {
  */
 export const moderateReview = asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const updates = {
+        ...req.body,
+        updated_at: new Date().toISOString(),
+    };
+
+    if (Object.prototype.hasOwnProperty.call(req.body, 'admin_reply')) {
+        updates.admin_replied_at = req.body.admin_reply ? new Date().toISOString() : null;
+    }
+
     const { data, error } = await supabaseAdmin
         .from('product_reviews')
-        .update({ ...req.body, updated_at: new Date().toISOString() })
+        .update(updates)
         .eq('id', id)
         .select()
         .single();
@@ -86,6 +95,19 @@ export const moderateReview = asyncHandler(async (req, res) => {
         throw error;
     }
     res.json({ data });
+});
+
+/** POST /reviews/bulk-moderate — bulk approve or reject reviews. Admin only. */
+export const bulkModerateReviews = asyncHandler(async (req, res) => {
+    const { ids, is_approved } = req.body;
+    const { data, error } = await supabaseAdmin
+        .from('product_reviews')
+        .update({ is_approved, updated_at: new Date().toISOString() })
+        .in('id', ids)
+        .select();
+
+    if (error) throw error;
+    res.json({ data: data || [], updated: (data || []).length });
 });
 
 /** DELETE /reviews/:id — delete a review. Admin only. */
